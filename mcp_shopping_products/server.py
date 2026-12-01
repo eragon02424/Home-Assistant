@@ -31,7 +31,7 @@ LOCATION_ID = int(os.environ.get("GROCY_LOCATION_ID", "2"))
 QU_PURCHASE = int(os.environ.get("GROCY_QU_PURCHASE", "2"))
 QU_STOCK = int(os.environ.get("GROCY_QU_STOCK", "2"))
 
-VERSION = "3.18.0"
+VERSION = "3.19.0"
 DATA_DIR = "/data"
 IMAGE_JOBS_FILE = f"{DATA_DIR}/image_jobs.json"
 LOOKUP_PENDING_FILE = f"{DATA_DIR}/lookup_pending.json"
@@ -60,7 +60,7 @@ _last_image_result: dict = {}
 onedrive = OneDriveClient(os.environ.get("ONEDRIVE_API_URL", ""), os.environ.get("ONEDRIVE_TOKEN", ""))
 
 
-# ── File helpers ─────────────────────────────────────────────────
+# ── File helpers ───────────────────────────────────
 
 def _load_json(path: str, default):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -81,7 +81,7 @@ def make_job_id() -> str:
     return f"job_{int(time.time() * 1000)}"
 
 
-# ── image_jobs ─────────────────────────────────────────────────────
+# ── image_jobs ───────────────────────────────────
 
 def load_image_jobs() -> list:
     return _load_json(IMAGE_JOBS_FILE, [])
@@ -105,7 +105,7 @@ def remove_image_job(job_id: str):
     save_image_jobs([j for j in load_image_jobs() if j.get("id") != job_id])
 
 
-# ── lookup helpers ─────────────────────────────────────────────────
+# ── lookup helpers ───────────────────────────────────
 
 def load_lookup_pending() -> list:
     return _load_json(LOOKUP_PENDING_FILE, [])
@@ -148,7 +148,7 @@ def set_search_term_local(product_id: int, term: str):
     save_search_terms(terms)
 
 
-# ── shopping list pending-delete helpers ────────────────────────────────
+# ── shopping list pending-delete helpers ────────────────────────
 
 def load_shopping_pending_delete() -> list:
     return _load_json(SHOPPING_PENDING_DELETE_FILE, [])
@@ -218,7 +218,7 @@ def start_shopping_purge_worker():
     print("[ShoppingList] Purge-Worker gestartet (Pruefung alle 5min)")
 
 
-# ── Grocy HTTP helpers ──────────────────────────────────────────────
+# ── Grocy HTTP helpers ──────────────────────────────
 
 async def grocy_get(client, path, params=None):
     return await client.get(f"{GROCY_BASE}{path}", params=params)
@@ -238,7 +238,7 @@ def text_to_html(text: str) -> str:
     )
 
 
-# ── OpenFoodFacts helpers ──────────────────────────────────────────────
+# ── OpenFoodFacts helpers ─────────────────────────────
 
 def off_lookup_ean(ean: str) -> list:
     try:
@@ -278,7 +278,7 @@ def off_search_text(search_term: str) -> list:
     return []
 
 
-# ── Worker: OFF lookup (1/min) ────────────────────────────────────────────────
+# ── Worker: OFF lookup (1/min) ──────────────────────────────────────
 
 def _run_off_lookup_tick():
     pending = load_lookup_pending()
@@ -330,7 +330,7 @@ def start_off_lookup_worker():
     print("[OFF] Lookup-Worker gestartet (1/min)")
 
 
-# ── Worker: image download (1/min) ────────────────────────────────────────────────
+# ── Worker: image download (1/min) ──────────────────────────────────────
 
 async def _upload_product_picture(grocy_id: int, image_bytes: bytes, ext: str = "jpg") -> bool:
     filename = f"product_{grocy_id}.{ext}"
@@ -498,7 +498,7 @@ def start_image_worker():
     print("[Image] Image-Worker gestartet (1/min)")
 
 
-# ── MCP tools ─────────────────────────────────────────────────────
+# ── MCP tools ───────────────────────────────────
 
 mcp = MCPServer(
     version=VERSION,
@@ -531,7 +531,16 @@ mcp = MCPServer(
         "CHANGING A PRODUCT UNIT: get_product(product_id) shows the current values (use them for\n"
         "  update_product_full), find_recipes_by_product(product_id) lists every recipe position that\n"
         "  must be adjusted afterwards with update_recipe_ingredient().\n\n"
-        "HELPERS: list_locations(), list_product_groups(), search_quantity_units()"
+        "HELPERS: list_locations(), create_location(), update_location(), list_product_groups(),\n"
+        "  search_quantity_units()\n\n"
+        "ELECTRONICS (tag 'Elektronik', not a product group - groups are cosmetic only): use\n"
+        "  create_electronics_product() to create in one atomic step (tag 'Elektronik' +\n"
+        "  'Stammdaten gepflegt' set together, so the food OFF-lookup never sees a gap).\n"
+        "  get_electronics_fields()/set_electronics_fields() for Bestellnummer/Hersteller/Bezugsquelle,\n"
+        "  download_product_datasheet(product_id, url) to attach a datasheet (file if downloadable,\n"
+        "  else just the link) - sets the derived tag 'Datenblatt hinterlegt'. Electronics products\n"
+        "  are excluded from the food routines (OFF-Lookup, Namenspruefung) via JOB_EXCLUDE_TAGS in\n"
+        "  grocy_tags.py, never via their product group."
     ),
 )
 
@@ -835,6 +844,30 @@ async def list_locations() -> dict:
 
 
 @mcp.tool()
+async def create_location(name: str, description: str = "") -> dict:
+    """Create a new Grocy storage location."""
+    async with httpx.AsyncClient(timeout=15) as client:
+        body = {"name": name}
+        if description:
+            body["description"] = description
+        r = await grocy_post(client, "/objects/locations", body)
+        if r.status_code != 200:
+            return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
+        return {"success": True, "location_id": int(r.json()["created_object_id"]), "name": name}
+
+
+@mcp.tool()
+async def update_location(location_id: int, name: str, description: str = "") -> dict:
+    """Rename or update a Grocy storage location."""
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await grocy_put(client, f"/objects/locations/{location_id}",
+                            json_body={"name": name, "description": description})
+        if r.status_code not in (200, 204):
+            return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
+        return {"success": True, "location_id": location_id, "name": name}
+
+
+@mcp.tool()
 async def list_product_groups(query: str = "") -> dict:
     """List Grocy product groups, optionally filtered by name."""
     async with httpx.AsyncClient(timeout=15) as client:
@@ -955,8 +988,10 @@ async def find_recipes_by_product(product_id: int) -> dict:
 
 
 @mcp.tool()
-async def create_product_simple(name: str) -> dict:
-    """Create a new product with just a name."""
+async def create_product_simple(name: str, tags: list[str] | None = None) -> dict:
+    """Create a new product with just a name. Optionale tags (z. B. ["Elektronik"]) werden
+    sofort beim Anlegen gesetzt, noch bevor irgendein automatischer Job (z. B. OFF-Lookup)
+    laufen kann - wichtig, damit ein Produkt nie kurzzeitig ohne seinen Tag existiert."""
     async with httpx.AsyncClient(timeout=15) as client:
         r = await grocy_post(client, "/objects/products", {
             "name": name, "location_id": LOCATION_ID,
@@ -964,7 +999,12 @@ async def create_product_simple(name: str) -> dict:
         })
         if r.status_code != 200:
             return {"success": False, "error": f"Grocy returned {r.status_code}"}
-        return {"success": True, "product_id": int(r.json()["created_object_id"]), "name": name}
+        product_id = int(r.json()["created_object_id"])
+        setter = globals().get("grocy_tags_set_product_flag")
+        if tags and setter:
+            for tag in tags:
+                await setter(client, product_id, tag, True)
+        return {"success": True, "product_id": product_id, "name": name, "tags": tags or []}
 
 
 @mcp.tool()
@@ -1160,7 +1200,7 @@ async def add_recipe_to_shopping_list(recipe_id: int, multiplier: float = 1) -> 
         return {"success": True, "added": added}
 
 
-# ── Ingress web UI ──────────────────────────────────────────────────
+# ── Ingress web UI ──────────────────────────────
 
 async def index(request: Request):
     with open("/static/index.html") as f:
@@ -1351,7 +1391,7 @@ async def api_shopping_list_restore(request: Request):
     return JSONResponse({"status": "ok", "list_item_id": list_item_id})
 
 
-# ── App assembly ─────────────────────────────────────────────────
+# ── App assembly ──────────────────────────────
 
 # DNS-Rebinding-Schutz aus, damit Anfragen über LAN-IP/Proxy akzeptiert werden
 mcp_app = mcp.streamable_http_app(
