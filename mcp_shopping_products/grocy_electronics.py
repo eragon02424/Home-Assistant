@@ -21,9 +21,12 @@ Datenblatt als Datei: Grocy kennt fuer Zusatzfelder keinen eigenen Dateityp, der
 einen beliebigen Upload per URL eignet (geprueft 2026-12-01: ensure_fields() versucht trotzdem
 zuerst den Typ "link" fuer die Link-Felder und faellt bei Ablehnung automatisch auf
 "text-single-line" zurueck - das Ergebnis steht in FIELD_TYPES nach dem ersten Start im
-Add-on-Log). Die Datei selbst liegt deshalb, genau wie Produkt- und Rezeptbilder, direkt im
-generischen Grocy-Dateispeicher (eigene Gruppe "productdocuments"); das Zusatzfeld speichert
-nur den Dateinamen.
+Add-on-Log). Die Datei selbst liegt deshalb im generischen Grocy-Dateispeicher, in der dafuer
+vorgesehenen festen Gruppe "equipmentmanuals" (Grocy laesst beim /files-Endpunkt nur eine feste
+Liste von Gruppennamen zu - equipmentmanuals, recipepictures, productpictures, userfiles,
+userpictures; ein frei erfundener Gruppenname wie "productdocuments" wird mit 400 "Invalid
+file group" abgelehnt, geprueft 2026-12-01 gegen die laufende Grocy-Instanz); das Zusatzfeld
+speichert nur den Dateinamen.
 """
 
 import base64
@@ -32,7 +35,7 @@ import httpx
 
 import grocy_tags
 
-FILE_GROUP = "productdocuments"
+FILE_GROUP = "equipmentmanuals"
 DATASHEET_FILE_FIELD = "produkt_datenblatt_datei"
 DATASHEET_LINK_FIELD = "produkt_datenblatt_link"
 ORDERNR_FIELD = "produkt_bestellnummer"
