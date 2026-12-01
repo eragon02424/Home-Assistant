@@ -10,17 +10,24 @@ Ein Tag bedeutet nur "dieser Schritt ist abgeschlossen" (es ist vorhanden), nich
     bzw. refresh_tags() automatisch gesetzt oder entfernt (kein manuelles Setzen).
   * manuelle Tags: "Eingriff erforderlich" (Rezept und Produkt: Routine darf nichts tun,
     Jonathan muss etwas erledigen) und bei Produkten "Stammdaten gepflegt" (setzt
-    update_product_full).
+    update_product_full) sowie "Elektronik" (markiert ein Produkt als Elektronik-Teil,
+    siehe grocy_electronics.py).
 
 Fehlt bei einem Rezept der Link, bekommt es "Eingriff erforderlich" mit dem Grund
 "Link fehlt"; steht spaeter ein Link in der Beschreibung, entfaellt der Eingriff von selbst.
+
+Grundsatz (Jonathan): ALLES laeuft ueber Tags, nicht ueber Produktgruppen. Produkte mit dem
+manuellen Tag "Elektronik" werden von den Lebensmittel-Ablaeufen (automatischer OFF-Lookup,
+Namenspruefung/Stammdatenpflege) ausgeschlossen. Welche Jobs welche Tags ausschliessen, steht
+zentral in JOB_EXCLUDE_TAGS unten (je Job eine must_not_have-Liste), nicht hart ueber Gruppen.
 
 install(server) registriert die Werkzeuge am MCP-Server aus server.py:
   * Tag-Werkzeuge fuer Rezepte und Produkte (Listen, set_tags, Eingriffe, Uebersicht)
   * Rezept-Werkzeuge get_recipe / update_recipe
   * Produktpflege get_products_for_name_review / update_product_full (Tor: Tag "Stammdaten gepflegt")
 und liefert die Funktion zurueck, die den Auto-Queue-Worker startet (Produkte mit dem Tag
-"Stammdaten gepflegt", ohne Bild und mit Suchbegriff kommen in den Bild-Lookup).
+"Stammdaten gepflegt", ohne Bild, ohne Ausschluss-Tag und mit Suchbegriff kommen in den
+Bild-Lookup).
 """
 
 import asyncio
@@ -42,12 +49,20 @@ TAG_AMOUNTS = "Mengen hinterlegt"
 TAG_LINK = "Link hinterlegt"
 TAG_MASTERDATA = "Stammdaten gepflegt"
 TAG_INTERVENTION = "Eingriff erforderlich"
+TAG_ELECTRONICS = "Elektronik"
+TAG_DATASHEET = "Datenblatt hinterlegt"
 REASON_LINK_MISSING = "Link fehlt"
+
+# Userfields, aus denen der abgeleitete Tag "Datenblatt hinterlegt" berechnet wird
+# (gesetzt von grocy_electronics.py). Hier nur gelesen, damit dieses Modul keine
+# Abhaengigkeit in die andere Richtung braucht.
+PRODUCT_DATASHEET_FILE_FIELD = "produkt_datenblatt_datei"
+PRODUCT_DATASHEET_LINK_FIELD = "produkt_datenblatt_link"
 
 RECIPE_DERIVED = [TAG_IMAGE, TAG_INSTRUCTION, TAG_PRODUCTS, TAG_AMOUNTS, TAG_LINK]
 RECIPE_MANUAL = [TAG_INTERVENTION]
-PRODUCT_DERIVED = [TAG_IMAGE]
-PRODUCT_MANUAL = [TAG_MASTERDATA, TAG_INTERVENTION]
+PRODUCT_DERIVED = [TAG_IMAGE, TAG_DATASHEET]
+PRODUCT_MANUAL = [TAG_MASTERDATA, TAG_INTERVENTION, TAG_ELECTRONICS]
 
 ENTITIES = {
     "recipes": {
@@ -58,6 +73,14 @@ ENTITIES = {
         "field": PRODUCT_FIELD, "reason": PRODUCT_REASON_FIELD, "caption": "Pflege-Tags",
         "derived": PRODUCT_DERIVED, "manual": PRODUCT_MANUAL, "objects": "products",
     },
+}
+
+# Zentrale, je Job konfigurierbare Ausschlussliste: Produkte mit einem dieser Tags
+# laufen NICHT durch den jeweiligen (Lebensmittel-)Job. Neue Ausnahmen kommen hier dazu,
+# nie als Sonderfall tief im Code oder ueber eine Produktgruppe.
+JOB_EXCLUDE_TAGS = {
+    "name_review": [TAG_ELECTRONICS],      # Namenspruefung/Stammdatenpflege-Liste (Lebensmittel-Routine)
+    "off_auto_queue": [TAG_ELECTRONICS],   # automatischer OFF-Lookup beim Anlegen/Pflegen
 }
 
 PLACEHOLDER_MAX = 0.0001  # Menge 0,00001 = bewusst vage Angabe (Prise, etwas)
@@ -130,7 +153,13 @@ def install(server):
         return tags
 
     def derive_product(prod) -> list:
-        return [TAG_IMAGE] if prod.get("picture_file_name") else []
+        tags = []
+        if prod.get("picture_file_name"):
+            tags.append(TAG_IMAGE)
+        uf = prod.get("userfields") or {}
+        if (uf.get(PRODUCT_DATASHEET_FILE_FIELD) or "").strip() or (uf.get(PRODUCT_DATASHEET_LINK_FIELD) or "").strip():
+            tags.append(TAG_DATASHEET)
+        return tags
 
     async def load_entity(client, entity):
         """Alle Objekte der Entitaet inkl. Zusatzfelder; bei Rezepten nur type=normal."""
@@ -245,12 +274,16 @@ def install(server):
                      | {i["product_id"] for i in server.load_lookup_done()}
                      | {j["grocy_id"] for j in server.load_image_jobs() if j.get("type") == "product_image"})
             search_terms = server.load_search_terms()
+            exclude = JOB_EXCLUDE_TAGS["off_auto_queue"]
             added = 0
             for p in products:
                 pid = p["id"]
                 if p.get("picture_file_name") or pid in known:
                     continue
-                if TAG_MASTERDATA not in _split((p.get("userfields") or {}).get(PRODUCT_FIELD)):
+                tags = _split((p.get("userfields") or {}).get(PRODUCT_FIELD))
+                if TAG_MASTERDATA not in tags:
+                    continue
+                if any(t in tags for t in exclude):
                     continue
                 term = search_terms.get(str(pid))
                 if not term:
@@ -276,7 +309,9 @@ def install(server):
     @mcp.tool()
     async def get_products_for_name_review() -> dict:
         """CLAUDE'S TASK: Set name, group, location, units, MHD and search_term.
-        Liefert Produkte ohne Tag 'Stammdaten gepflegt' und ohne 'Eingriff erforderlich'."""
+        Liefert Produkte ohne Tag 'Stammdaten gepflegt' und ohne 'Eingriff erforderlich'.
+        Elektronik-Produkte (Tag 'Elektronik') laufen nicht ueber diese Lebensmittel-Liste,
+        sondern ueber create_electronics_product() / die Elektronik-Werkzeuge."""
         async with httpx.AsyncClient(timeout=30) as client:
             pr = await grocy_get(client, "/objects/products")
             if pr.status_code != 200:
@@ -284,10 +319,13 @@ def install(server):
             products = pr.json()
             barcodes = await barcodes_by_product(client)
         search_terms = server.load_search_terms()
+        exclude = JOB_EXCLUDE_TAGS["name_review"]
         results = []
         for p in products:
             tags = _split((p.get("userfields") or {}).get(PRODUCT_FIELD))
             if TAG_MASTERDATA in tags or TAG_INTERVENTION in tags:
+                continue
+            if any(t in tags for t in exclude):
                 continue
             pid = p["id"]
             results.append({
@@ -317,7 +355,8 @@ def install(server):
         reviewed: bool = True,
     ) -> dict:
         """Full product update. AUTO-MERGE on UNIQUE name conflict.
-        reviewed=true setzt den Tag 'Stammdaten gepflegt' (reiht das Produkt fuer den Bild-Lookup ein),
+        reviewed=true setzt den Tag 'Stammdaten gepflegt' (reiht das Produkt fuer den Bild-Lookup ein,
+        ausser es traegt einen Ausschluss-Tag wie 'Elektronik'; siehe JOB_EXCLUDE_TAGS),
         reviewed=false entfernt ihn.
         Locations: 2=Kuehlschrank, 3=Vorratsschrank, 4=Gefrierschrank, 5=Lagerschrank"""
         if search_term:
@@ -363,7 +402,10 @@ def install(server):
         """Alle Pflege-Tags je Entitaet (recipes, products). 'derived' werden automatisch aus
         den Grocy-Daten gesetzt (nicht manuell setzbar), 'manual' setzt Claude mit set_tags()
         bzw. (Stammdaten gepflegt) update_product_full().
-        Ein Tag bedeutet nur: Schritt abgeschlossen / Daten vorhanden, keine Plausibilitaetspruefung."""
+        Ein Tag bedeutet nur: Schritt abgeschlossen / Daten vorhanden, keine Plausibilitaetspruefung.
+        'Elektronik' markiert Elektronik-Produkte und schliesst sie von den Lebensmittel-Ablaeufen
+        aus (siehe job_exclude_tags); 'Datenblatt hinterlegt' wird aus den Elektronik-Zusatzfeldern
+        abgeleitet (siehe grocy_electronics.py)."""
         return {"recipes": {"derived": RECIPE_DERIVED, "manual": RECIPE_MANUAL,
                             "regeln": {
                                 TAG_IMAGE: "Rezept hat ein Bild",
@@ -377,7 +419,10 @@ def install(server):
                              "regeln": {
                                  TAG_MASTERDATA: "manuell, gesetzt von update_product_full(reviewed=true): Stammdaten gepflegt",
                                  TAG_IMAGE: "Produkt hat ein Bild",
-                                 TAG_INTERVENTION: "manuell: Rueckfrage an Jonathan, nichts am Produkt aendern (Grund Pflicht)"}}}
+                                 TAG_DATASHEET: "abgeleitet: Produkt hat ein Datenblatt (Datei oder Link, siehe grocy_electronics.py)",
+                                 TAG_ELECTRONICS: "manuell: Produkt ist Elektronik, nicht Lebensmittel; schliesst die Lebensmittel-Ablaeufe aus",
+                                 TAG_INTERVENTION: "manuell: Rueckfrage an Jonathan, nichts am Produkt aendern (Grund Pflicht)"}},
+                "job_exclude_tags": JOB_EXCLUDE_TAGS}
 
     @mcp.tool()
     async def refresh_tags(entity: str = "all") -> dict:
@@ -395,7 +440,9 @@ def install(server):
 
     @mcp.tool()
     async def get_tag_overview() -> dict:
-        """Anzahl je Tag fuer Rezepte und Produkte (nach automatischer Aktualisierung)."""
+        """Anzahl je Tag fuer Rezepte und Produkte (nach automatischer Aktualisierung).
+        Bei Produkten zusaetzlich 'elektronik' und 'lebensmittel_sonstiges': rein ueber den
+        Tag 'Elektronik' gezaehlt, nicht ueber eine Produktgruppe."""
         result = {}
         async with httpx.AsyncClient(timeout=120) as client:
             for entity, cfg in ENTITIES.items():
@@ -406,6 +453,10 @@ def install(server):
                     for t in _split((it.get("userfields") or {}).get(cfg["field"])):
                         counts[t] = counts.get(t, 0) + 1
                 result[entity] = {"total": len(items), "tags": counts}
+                if entity == "products":
+                    elektronik = counts.get(TAG_ELECTRONICS, 0)
+                    result[entity]["elektronik"] = elektronik
+                    result[entity]["lebensmittel_sonstiges"] = len(items) - elektronik
         return result
 
     @mcp.tool()
@@ -435,6 +486,8 @@ def install(server):
         """Produkte, die ALLE Tags in must_have tragen und KEINEN aus must_not_have.
         Beispiele: Stammdatenpflege offen = must_not_have=['Stammdaten gepflegt','Eingriff erforderlich'];
         Bild fehlt = must_have=['Stammdaten gepflegt'], must_not_have=['Bild hinterlegt','Eingriff erforderlich'].
+        Lebensmittel-Bildsuche ohne Elektronik: must_not_have=['Bild hinterlegt','Eingriff erforderlich','Elektronik'].
+        Elektronikpflege: must_have=['Elektronik'], must_not_have=['Datenblatt hinterlegt'].
         Je Treffer 'image_state': none | lookup_pending | decision_open | image_job_active."""
         rows = await collect("products", must_have, must_not_have, refresh_first)
         rows.sort(key=lambda r: r[0]["id"])
@@ -462,12 +515,13 @@ def install(server):
     async def set_tags(entity: str, item_id: int, add: list[str] | None = None,
                        remove: list[str] | None = None, reason: str | None = None) -> dict:
         """Setzt oder entfernt MANUELLE Tags an einem Rezept (entity='recipes') oder Produkt
-        (entity='products'). Manuell: 'Eingriff erforderlich' (Rezept und Produkt) und bei Produkten
-        'Stammdaten gepflegt' (normalerweise setzt das update_product_full). Beim Setzen von
+        (entity='products'). Manuell: 'Eingriff erforderlich' (Rezept und Produkt), bei Produkten
+        zusaetzlich 'Stammdaten gepflegt' (normalerweise setzt das update_product_full) und
+        'Elektronik' (markiert Elektronik-Teile, schliesst Lebensmittel-Ablaeufe aus). Beim Setzen von
         'Eingriff erforderlich' ist reason Pflicht (was muss Jonathan tun? Fehlender Rezept-Link: 'Link fehlt');
         beim Entfernen wird der Grund geleert.
-        Automatische Tags (Bild, Link, Anleitung, Produkte, Mengen) werden aus den
-        Daten abgeleitet und koennen nicht von Hand gesetzt werden."""
+        Automatische Tags (Bild, Link, Anleitung, Produkte, Mengen, Datenblatt hinterlegt) werden aus
+        den Daten abgeleitet und koennen nicht von Hand gesetzt werden."""
         if entity not in ENTITIES:
             raise ValueError("entity muss 'recipes' oder 'products' sein")
         cfg = ENTITIES[entity]
@@ -563,5 +617,12 @@ def install(server):
             await refresh(client, "recipes")
             tags = _split((await grocy_get(client, f"/userfields/recipes/{recipe_id}")).json().get(RECIPE_FIELD))
         return {"success": True, "recipe_id": recipe_id, "tags": tags}
+
+    # set_product_flag wird von grocy_electronics.py wiederverwendet, damit das Setzen des
+    # Tags 'Elektronik' und 'Stammdaten gepflegt' beim Anlegen atomar in einem Werkzeugaufruf
+    # passiert (kein Zeitfenster, in dem der Auto-Queue-Worker ein frisch angelegtes
+    # Elektronik-Produkt faelschlich fuer den OFF-Lookup einreiht).
+    server.grocy_tags_set_product_flag = set_product_flag
+    server.grocy_tags_ensure_fields = ensure_fields
 
     return start_auto_queue_worker
