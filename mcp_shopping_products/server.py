@@ -31,7 +31,7 @@ LOCATION_ID = int(os.environ.get("GROCY_LOCATION_ID", "2"))
 QU_PURCHASE = int(os.environ.get("GROCY_QU_PURCHASE", "2"))
 QU_STOCK = int(os.environ.get("GROCY_QU_STOCK", "2"))
 
-VERSION = "3.19.0"
+VERSION = "3.20.0"
 DATA_DIR = "/data"
 IMAGE_JOBS_FILE = f"{DATA_DIR}/image_jobs.json"
 LOOKUP_PENDING_FILE = f"{DATA_DIR}/lookup_pending.json"
@@ -509,14 +509,17 @@ mcp = MCPServer(
         "  'step completed / data present'. Derived tags are set automatically; manual tags via set_tags():\n"
         "  'Eingriff erforderlich' (+ reason) locks an item for the routines until Jonathan acts.\n"
         "  Task lists: list_recipes_by_tags(), list_products_by_tags(), list_interventions(); counts: get_tag_overview().\n\n"
-        "PRODUCT FLOW:\n"
+        "PRODUCTS: create_product(name, location_id, product_group_id, qu_id_stock, qu_id_purchase, ...)\n"
+        "  for a brand-new product (error if the name exists - no silent merge); update_product(product_id\n"
+        "  or name, ...) to change an existing one (not found -> error with similar names). Neither tool\n"
+        "  guesses: give every field you already know.\n"
+        "PRODUCT FLOW (existing products needing data):\n"
         "1. list_products_by_tags(must_not_have=['Stammdaten gepflegt','Eingriff erforderlich']) or\n"
-        "   get_products_for_name_review() -> update_product_full() (sets tag 'Stammdaten gepflegt',\n"
-        "   which queues the product for the image lookup)\n"
+        "   get_products_for_name_review() -> update_product(reviewed=true) (sets tag 'Stammdaten\n"
+        "   gepflegt', which queues the product for the image lookup)\n"
         "2. get_products_for_lookup_decision() -> set_lookup_decision() or skip_lookup_job()\n"
         "3. get_products_pending_lookup() - INFO ONLY\n"
-        "MERGE: merge_products(product_id_to_remove, product_id_to_keep); update_product_full()\n"
-        "  auto-merges on UNIQUE name conflict.\n\n"
+        "MERGE (real duplicates only): merge_products(product_id_to_remove, product_id_to_keep).\n\n"
         "STUCK JOBS: list_image_jobs() shows needs_user_decision=true jobs. The worker STILL RETRIES\n"
         "  these every minute. Inform the user of the error and the bildname/URL.\n"
         "  dismiss_failed_image_job(job_id) only removes a job if the user explicitly asks.\n"
@@ -524,12 +527,14 @@ mcp = MCPServer(
         "MANUAL PRODUCT IMAGES: if OFF has no good match, find a direct image URL on the web (must end in\n"
         "  .jpg/.jpeg/.png/.webp, not a webpage link) and call queue_product_image_job(product_id, image_url).\n"
         "  The add-on downloads and attaches it; jobs are tagged source='claude_web'.\n\n"
-        "RECIPES: get_recipe(), update_recipe(), create_or_update_recipe(), add/update/remove_recipe_ingredient().\n"
+        "RECIPES: create_recipe() for a brand-new recipe (error if the name exists), update_recipe()\n"
+        "  to change an existing one (also for just setting rezeptart), get_recipe(),\n"
+        "  add/update/remove_recipe_ingredient().\n"
         "  Pictures: upload_recipe_picture_base64() for an image the user shares directly,\n"
         "  queue_recipe_image_job(recipe_id, image_url=...) for a web link or bildname=... for a OneDrive photo.\n"
-        "  Category: get_recipe_type_options(), then create_or_update_recipe(rezeptart=...).\n\n"
+        "  Category: get_recipe_type_options() lists the allowed rezeptart values.\n\n"
         "CHANGING A PRODUCT UNIT: get_product(product_id) shows the current values (use them for\n"
-        "  update_product_full), find_recipes_by_product(product_id) lists every recipe position that\n"
+        "  update_product()), find_recipes_by_product(product_id) lists every recipe position that\n"
         "  must be adjusted afterwards with update_recipe_ingredient().\n\n"
         "HELPERS: list_locations(), create_location(), update_location(), list_product_groups(),\n"
         "  search_quantity_units()\n\n"
@@ -665,16 +670,6 @@ async def get_products_pending_lookup() -> dict:
                              "failed_attempts": j.get("failed_attempts", 0),
                              "last_error": j.get("last_error")} for j in needs_attention],
     }
-
-
-@mcp.tool()
-async def list_lookup_jobs() -> dict:
-    """Alias for get_products_for_lookup_decision()."""
-    done = load_lookup_done()
-    needs_decision = [j for j in done
-                      if j.get("decision") is None and len(j.get("off_results", [])) > 0]
-    return {"pending_count": len(needs_decision), "jobs": needs_decision,
-            "lookup_pending_count": len(load_lookup_pending())}
 
 
 @mcp.tool()
@@ -938,7 +933,7 @@ async def search_products(query: str) -> dict:
 async def get_product(product_id: int) -> dict:
     """Read one product with group, location, stock/purchase unit (id and name),
     best-before days, current stock amount, description and the locally stored
-    search_term. Use it before update_product_full() so no value has to be guessed."""
+    search_term. Use it before update_product() so no value has to be guessed."""
     async with httpx.AsyncClient(timeout=15) as client:
         r = await grocy_get(client, f"/objects/products/{product_id}")
         if r.status_code != 200:
@@ -985,26 +980,6 @@ async def find_recipes_by_product(product_id: int) -> dict:
                     "qu_id": pos.get("qu_id"), "unit_name": unit_names.get(pos.get("qu_id"))}
                    for pos in pr.json()]
         return {"count": len(results), "results": results}
-
-
-@mcp.tool()
-async def create_product_simple(name: str, tags: list[str] | None = None) -> dict:
-    """Create a new product with just a name. Optionale tags (z. B. ["Elektronik"]) werden
-    sofort beim Anlegen gesetzt, noch bevor irgendein automatischer Job (z. B. OFF-Lookup)
-    laufen kann - wichtig, damit ein Produkt nie kurzzeitig ohne seinen Tag existiert."""
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await grocy_post(client, "/objects/products", {
-            "name": name, "location_id": LOCATION_ID,
-            "qu_id_purchase": QU_PURCHASE, "qu_id_stock": QU_STOCK,
-        })
-        if r.status_code != 200:
-            return {"success": False, "error": f"Grocy returned {r.status_code}"}
-        product_id = int(r.json()["created_object_id"])
-        setter = globals().get("grocy_tags_set_product_flag")
-        if tags and setter:
-            for tag in tags:
-                await setter(client, product_id, tag, True)
-        return {"success": True, "product_id": product_id, "name": name, "tags": tags or []}
 
 
 @mcp.tool()
@@ -1062,28 +1037,21 @@ async def get_recipe_type_options() -> dict:
 
 
 @mcp.tool()
-async def create_or_update_recipe(name: str, description: str = "", base_servings: float = 1,
-                                   rezeptart: str = "") -> dict:
-    """Create or update a recipe. Optionally set 'rezeptart' (one value from
-    get_recipe_type_options) to categorize the recipe, e.g. 'Auflauf', 'Kuchen', 'Suppen'."""
-    html_desc = text_to_html(description)
+async def create_recipe(name: str, description: str = "", base_servings: float = 1,
+                         rezeptart: str = "") -> dict:
+    """Legt ein NEUES Rezept bewusst an. Existiert der Name schon: Fehler, legt nie ein
+    zweites an und aendert das bestehende nicht - zum Aendern eines bestehenden Rezepts
+    (auch nur rezeptart) update_recipe(recipe_id, ...) verwenden. Optional 'rezeptart'
+    (ein Wert aus get_recipe_type_options) zum Kategorisieren, z. B. 'Auflauf', 'Kuchen'."""
     async with httpx.AsyncClient(timeout=15) as client:
         existing = await grocy_get(client, "/objects/recipes", params={"query[]": f"name={name}"})
         if existing.status_code == 200 and existing.json():
-            recipe_id = existing.json()[0]["id"]
-            ur = await grocy_put(client, f"/objects/recipes/{recipe_id}",
-                                 json_body={"description": html_desc, "base_servings": base_servings})
-            if ur.status_code not in (200, 204):
-                return {"success": False, "error": f"Grocy returned {ur.status_code}"}
-            if rezeptart:
-                uf = await grocy_put(client, f"/userfields/recipes/{recipe_id}",
-                                     json_body={"rezeptart": rezeptart})
-                if uf.status_code not in (200, 204):
-                    return {"success": True, "recipe_id": recipe_id, "name": name, "created": False,
-                            "userfield_warning": f"Grocy returned {uf.status_code} setting rezeptart"}
-            return {"success": True, "recipe_id": recipe_id, "name": name, "created": False}
+            return {"success": False,
+                    "error": f"Rezept '{name}' existiert bereits (ID {existing.json()[0]['id']}). "
+                             f"Zum Aendern update_recipe() verwenden."}
         cr = await grocy_post(client, "/objects/recipes",
-                              {"name": name, "description": html_desc, "base_servings": base_servings})
+                              {"name": name, "description": text_to_html(description),
+                               "base_servings": base_servings})
         if cr.status_code != 200:
             return {"success": False, "error": f"Grocy returned {cr.status_code}"}
         recipe_id = int(cr.json()["created_object_id"])
@@ -1091,9 +1059,9 @@ async def create_or_update_recipe(name: str, description: str = "", base_serving
             uf = await grocy_put(client, f"/userfields/recipes/{recipe_id}",
                                  json_body={"rezeptart": rezeptart})
             if uf.status_code not in (200, 204):
-                return {"success": True, "recipe_id": recipe_id, "name": name, "created": True,
+                return {"success": True, "recipe_id": recipe_id, "name": name,
                         "userfield_warning": f"Grocy returned {uf.status_code} setting rezeptart"}
-        return {"success": True, "recipe_id": recipe_id, "name": name, "created": True}
+        return {"success": True, "recipe_id": recipe_id, "name": name}
 
 
 @mcp.tool()

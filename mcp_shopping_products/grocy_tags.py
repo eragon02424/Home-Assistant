@@ -10,7 +10,7 @@ Ein Tag bedeutet nur "dieser Schritt ist abgeschlossen" (es ist vorhanden), nich
     bzw. refresh_tags() automatisch gesetzt oder entfernt (kein manuelles Setzen).
   * manuelle Tags: "Eingriff erforderlich" (Rezept und Produkt: Routine darf nichts tun,
     Jonathan muss etwas erledigen) und bei Produkten "Stammdaten gepflegt" (setzt
-    update_product_full) sowie "Elektronik" (markiert ein Produkt als Elektronik-Teil,
+    update_product) sowie "Elektronik" (markiert ein Produkt als Elektronik-Teil,
     siehe grocy_electronics.py).
 
 Fehlt bei einem Rezept der Link, bekommt es "Eingriff erforderlich" mit dem Grund
@@ -24,7 +24,7 @@ zentral in JOB_EXCLUDE_TAGS unten (je Job eine must_not_have-Liste), nicht hart 
 install(server) registriert die Werkzeuge am MCP-Server aus server.py:
   * Tag-Werkzeuge fuer Rezepte und Produkte (Listen, set_tags, Eingriffe, Uebersicht)
   * Rezept-Werkzeuge get_recipe / update_recipe
-  * Produktpflege get_products_for_name_review / update_product_full (Tor: Tag "Stammdaten gepflegt")
+  * Produktpflege get_products_for_name_review / create_product / update_product (Tor: Tag "Stammdaten gepflegt")
 und liefert die Funktion zurueck, die den Auto-Queue-Worker startet (Produkte mit dem Tag
 "Stammdaten gepflegt", ohne Bild, ohne Ausschluss-Tag und mit Suchbegriff kommen in den
 Bild-Lookup).
@@ -111,6 +111,7 @@ def install(server):
     mcp = server.mcp
     grocy_get = server.grocy_get
     grocy_put = server.grocy_put
+    grocy_post = server.grocy_post
     state = {"ready": False}
 
     # ── Zusatzfelder anlegen bzw. Optionsliste aktuell halten ────────────────
@@ -308,25 +309,18 @@ def install(server):
     # ── Produktpflege ────────────────────────────────────────────────────────
     @mcp.tool()
     async def get_products_for_name_review() -> dict:
-        """CLAUDE'S TASK: Set name, group, location, units, MHD and search_term.
-        Liefert Produkte ohne Tag 'Stammdaten gepflegt' und ohne 'Eingriff erforderlich'.
-        Elektronik-Produkte (Tag 'Elektronik') laufen nicht ueber diese Lebensmittel-Liste,
-        sondern ueber create_electronics_product() / die Elektronik-Werkzeuge."""
+        """CLAUDE'S TASK: Set name, group, location, units, MHD and search_term (update_product()).
+        Liefert Produkte ohne Tag 'Stammdaten gepflegt' und ohne 'Eingriff erforderlich'
+        (ueber dieselbe Tag-Liste wie list_products_by_tags, JOB_EXCLUDE_TAGS['name_review']
+        zusaetzlich ausgeschlossen). Elektronik-Produkte (Tag 'Elektronik') laufen nicht ueber
+        diese Lebensmittel-Liste, sondern ueber create_electronics_product() / die
+        Elektronik-Werkzeuge."""
+        rows = await collect("products", [], [TAG_MASTERDATA, TAG_INTERVENTION] + JOB_EXCLUDE_TAGS["name_review"], True)
         async with httpx.AsyncClient(timeout=30) as client:
-            pr = await grocy_get(client, "/objects/products")
-            if pr.status_code != 200:
-                return {"count": 0, "results": [], "error": f"Grocy returned {pr.status_code}"}
-            products = pr.json()
             barcodes = await barcodes_by_product(client)
         search_terms = server.load_search_terms()
-        exclude = JOB_EXCLUDE_TAGS["name_review"]
         results = []
-        for p in products:
-            tags = _split((p.get("userfields") or {}).get(PRODUCT_FIELD))
-            if TAG_MASTERDATA in tags or TAG_INTERVENTION in tags:
-                continue
-            if any(t in tags for t in exclude):
-                continue
+        for p, _tags, _reason in sorted(rows, key=lambda r: r[0]["id"]):
             pid = p["id"]
             results.append({
                 "product_id": pid, "name": p.get("name"), "description": p.get("description"),
@@ -342,66 +336,110 @@ def install(server):
         return {"count": len(results), "results": results}
 
     @mcp.tool()
-    async def update_product_full(
-        product_id: int,
+    async def create_product(
         name: str,
-        search_term: str,
+        location_id: int,
+        product_group_id: int,
+        qu_id_stock: int,
+        qu_id_purchase: int,
         description: str = "",
+        default_best_before_days: int = 0,
+        search_term: str = "",
+        tags: list[str] | None = None,
+        reviewed: bool = False,
+    ) -> dict:
+        """Legt ein NEUES Produkt bewusst an (Pflicht: Name, Lagerort, Produktgruppe,
+        Mengeneinheiten fuer Lager und Einkauf). Existiert der Name schon: Fehler, kein
+        Auto-Merge - zum Aendern eines bestehenden Produkts update_product() verwenden,
+        bei echten Duplikaten merge_products().
+        tags (z. B. ["Elektronik"]) und reviewed=true (Tag 'Stammdaten gepflegt') werden,
+        falls gesetzt, ATOMAR mit dem Anlegen in die Grocy-Antwort desselben Aufrufs
+        geschrieben - kein Zeitfenster, in dem der Auto-Queue-Worker ein frisch angelegtes
+        Produkt vor dem Setzen seiner Tags faelschlich fuer den OFF-Lookup einreiht.
+        Locations: 2=Kuehlschrank, 3=Vorratsschrank, 4=Gefrierschrank, 5=Lagerschrank"""
+        all_tags = list(tags or [])
+        if reviewed and TAG_MASTERDATA not in all_tags:
+            all_tags.append(TAG_MASTERDATA)
+        validate_tags("products", all_tags, "tags")
+        async with httpx.AsyncClient(timeout=15) as client:
+            existing = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
+            if existing.status_code == 200 and existing.json():
+                return {"success": False,
+                        "error": f"Produkt '{name}' existiert bereits (ID {existing.json()[0]['id']}). "
+                                 f"Zum Aendern update_product() verwenden."}
+            body = {"name": name, "description": description, "location_id": location_id,
+                    "product_group_id": product_group_id, "qu_id_stock": qu_id_stock,
+                    "qu_id_purchase": qu_id_purchase, "default_best_before_days": default_best_before_days}
+            r = await grocy_post(client, "/objects/products", body)
+            if r.status_code != 200:
+                return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
+            product_id = int(r.json()["created_object_id"])
+            if search_term:
+                server.set_search_term_local(product_id, search_term)
+            if all_tags:
+                ordered = _join([t for t in _all_tags("products") if t in all_tags])
+                tr = await grocy_put(client, f"/userfields/products/{product_id}",
+                                     json_body={PRODUCT_FIELD: ordered})
+                if tr.status_code not in (200, 204):
+                    return {"success": False, "product_id": product_id,
+                            "error": f"Produkt angelegt, Tags fehlgeschlagen: {tr.status_code}"}
+        return {"success": True, "product_id": product_id, "name": name, "tags": all_tags}
+
+    @mcp.tool()
+    async def update_product(
+        product_id: int | None = None,
+        name: str | None = None,
+        new_name: str | None = None,
+        search_term: str | None = None,
+        description: str | None = None,
         product_group_id: int | None = None,
         location_id: int | None = None,
         qu_id_stock: int | None = None,
         qu_id_purchase: int | None = None,
-        default_best_before_days: int = 0,
-        reviewed: bool = True,
+        default_best_before_days: int | None = None,
+        reviewed: bool | None = None,
     ) -> dict:
-        """Full product update. AUTO-MERGE on UNIQUE name conflict.
-        reviewed=true setzt den Tag 'Stammdaten gepflegt' (reiht das Produkt fuer den Bild-Lookup ein,
-        ausser es traegt einen Ausschluss-Tag wie 'Elektronik'; siehe JOB_EXCLUDE_TAGS),
-        reviewed=false entfernt ihn.
-        Locations: 2=Kuehlschrank, 3=Vorratsschrank, 4=Gefrierschrank, 5=Lagerschrank"""
-        if search_term:
-            server.set_search_term_local(product_id, search_term)
-        body = {"name": name, "description": description,
-                "default_best_before_days": default_best_before_days}
-        for key, value in (("product_group_id", product_group_id), ("location_id", location_id),
-                           ("qu_id_stock", qu_id_stock), ("qu_id_purchase", qu_id_purchase)):
-            if value is not None:
-                body[key] = value
-        async with httpx.AsyncClient(timeout=30) as client:
-            r = await grocy_put(client, f"/objects/products/{product_id}", json_body=body)
-            if r.status_code in (200, 204):
+        """Aendert ein BESTEHENDES Produkt, legt nie eins an. Finden ueber product_id ODER
+        den exakten aktuellen name (genau eins angeben). Nur uebergebene Felder aendern sich;
+        reviewed (Tag 'Stammdaten gepflegt', siehe JOB_EXCLUDE_TAGS fuer Ausnahmen wie
+        'Elektronik') nur bei ausdruecklicher Angabe. Umbenennen: product_id + new_name
+        angeben. Nicht gefunden: Fehler mit aehnlichen Treffern (Substring-Suche)."""
+        if product_id is None and not name:
+            return {"success": False, "error": "product_id oder name angeben"}
+        async with httpx.AsyncClient(timeout=15) as client:
+            if product_id is None:
+                exact = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
+                if exact.status_code == 200 and exact.json():
+                    product_id = exact.json()[0]["id"]
+                else:
+                    similar = await grocy_get(client, "/objects/products", params={"query[]": f"name~{name}"})
+                    names = [p.get("name") for p in similar.json()] if similar.status_code == 200 else []
+                    return {"success": False, "error": f"Produkt '{name}' nicht gefunden.",
+                            "similar": names[:10]}
+            body = {}
+            for key, value in (("name", new_name), ("description", description),
+                               ("product_group_id", product_group_id), ("location_id", location_id),
+                               ("qu_id_stock", qu_id_stock), ("qu_id_purchase", qu_id_purchase),
+                               ("default_best_before_days", default_best_before_days)):
+                if value is not None:
+                    body[key] = value
+            if body:
+                r = await grocy_put(client, f"/objects/products/{product_id}", json_body=body)
+                if r.status_code not in (200, 204):
+                    return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
+            if search_term is not None:
+                server.set_search_term_local(product_id, search_term)
+            if reviewed is not None:
                 await set_product_flag(client, product_id, TAG_MASTERDATA, reviewed)
-                return {"success": True, "product_id": product_id, "name": name,
-                        "search_term": search_term, "reviewed": reviewed}
-            if r.status_code == 400 and "UNIQUE constraint" in r.text:
-                existing_r = await grocy_get(client, "/objects/products",
-                                             params={"query[]": f"name={name}"})
-                if existing_r.status_code == 200 and existing_r.json():
-                    existing_id = existing_r.json()[0]["id"]
-                    if existing_id != product_id:
-                        merge_r = await client.post(
-                            f"{server.GROCY_BASE}/stock/products/{product_id}/merge/{existing_id}"
-                        )
-                        if merge_r.status_code in (200, 204):
-                            terms = server.load_search_terms()
-                            if str(existing_id) not in terms and search_term:
-                                terms[str(existing_id)] = search_term
-                            terms.pop(str(product_id), None)
-                            server.save_search_terms(terms)
-                            print(f"[Merge] Auto-merge {product_id} -> {existing_id} ('{name}')")
-                            return {"success": True, "merged": True, "product_id": existing_id,
-                                    "removed_id": product_id, "name": name, "search_term": search_term,
-                                    "note": f"Duplikat {product_id} in {existing_id} zusammengefuehrt."}
-                        return {"success": False,
-                                "error": f"Auto-merge fehlgeschlagen: {merge_r.status_code}"}
-            return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:100]}"}
+        return {"success": True, "product_id": product_id, "name": new_name or name,
+                "reviewed": reviewed}
 
     # ── Tag-Werkzeuge ────────────────────────────────────────────────────────
     @mcp.tool()
     async def get_tag_definitions() -> dict:
         """Alle Pflege-Tags je Entitaet (recipes, products). 'derived' werden automatisch aus
         den Grocy-Daten gesetzt (nicht manuell setzbar), 'manual' setzt Claude mit set_tags()
-        bzw. (Stammdaten gepflegt) update_product_full().
+        bzw. (Stammdaten gepflegt) update_product().
         Ein Tag bedeutet nur: Schritt abgeschlossen / Daten vorhanden, keine Plausibilitaetspruefung.
         'Elektronik' markiert Elektronik-Produkte und schliesst sie von den Lebensmittel-Ablaeufen
         aus (siehe job_exclude_tags); 'Datenblatt hinterlegt' wird aus den Elektronik-Zusatzfeldern
@@ -417,7 +455,7 @@ def install(server):
                                                    f"Fehlender Link: Grund '{REASON_LINK_MISSING}', entfaellt automatisch, sobald ein Link in der Beschreibung steht")}},
                 "products": {"derived": PRODUCT_DERIVED, "manual": PRODUCT_MANUAL,
                              "regeln": {
-                                 TAG_MASTERDATA: "manuell, gesetzt von update_product_full(reviewed=true): Stammdaten gepflegt",
+                                 TAG_MASTERDATA: "manuell, gesetzt von create_product(reviewed=true) oder update_product(reviewed=true): Stammdaten gepflegt",
                                  TAG_IMAGE: "Produkt hat ein Bild",
                                  TAG_DATASHEET: "abgeleitet: Produkt hat ein Datenblatt (Datei oder Link, siehe grocy_electronics.py)",
                                  TAG_ELECTRONICS: "manuell: Produkt ist Elektronik, nicht Lebensmittel; schliesst die Lebensmittel-Ablaeufe aus",
@@ -516,7 +554,7 @@ def install(server):
                        remove: list[str] | None = None, reason: str | None = None) -> dict:
         """Setzt oder entfernt MANUELLE Tags an einem Rezept (entity='recipes') oder Produkt
         (entity='products'). Manuell: 'Eingriff erforderlich' (Rezept und Produkt), bei Produkten
-        zusaetzlich 'Stammdaten gepflegt' (normalerweise setzt das update_product_full) und
+        zusaetzlich 'Stammdaten gepflegt' (normalerweise setzt das create_product/update_product) und
         'Elektronik' (markiert Elektronik-Teile, schliesst Lebensmittel-Ablaeufe aus). Beim Setzen von
         'Eingriff erforderlich' ist reason Pflicht (was muss Jonathan tun? Fehlender Rezept-Link: 'Link fehlt');
         beim Entfernen wird der Grund geleert.
