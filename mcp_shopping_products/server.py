@@ -31,7 +31,7 @@ LOCATION_ID = int(os.environ.get("GROCY_LOCATION_ID", "2"))
 QU_PURCHASE = int(os.environ.get("GROCY_QU_PURCHASE", "2"))
 QU_STOCK = int(os.environ.get("GROCY_QU_STOCK", "2"))
 
-VERSION = "3.21.0"
+VERSION = "3.22.0"
 DATA_DIR = "/data"
 IMAGE_JOBS_FILE = f"{DATA_DIR}/image_jobs.json"
 LOOKUP_PENDING_FILE = f"{DATA_DIR}/lookup_pending.json"
@@ -550,7 +550,25 @@ mcp = MCPServer(
         "  name search_term. download_product_datasheet(product_id, url) attaches a datasheet (file\n"
         "  if downloadable, else just the link) - sets the derived tag 'Datenblatt hinterlegt'.\n"
         "  Electronics products are excluded from the food routines (OFF-Lookup, Namenspruefung) via\n"
-        "  JOB_EXCLUDE_TAGS in grocy_tags.py, never via their product group."
+        "  JOB_EXCLUDE_TAGS in grocy_tags.py, never via their product group.\n\n"
+        "ELECTRONICS DATASHEET & ECKDATEN: every component has a datasheet (file and/or link) -\n"
+        "  the PDF is the binding source for all technical values. Its key specs (Eckdaten) belong\n"
+        "  in the normal product description, per Bauteilart - Mikrocontroller: Familie,\n"
+        "  Versorgungsspannung, max. Strom je Pin/gesamt, Flash/RAM, Funk, Gehaeuse; Board:\n"
+        "  Mikrocontroller, Regler (Typ + max. Strom), Eingangsspannung, nutzbare/Sonderpins,\n"
+        "  Abmessungen, Anschluss; Spannungsregler: Typ, Ausgangsspannung, max. Strom,\n"
+        "  Eingangsbereich, Dropout/Wirkungsgrad, Gehaeuse; Transistor/MOSFET: Typ, max.\n"
+        "  Spannung/Strom, Gate-Schwelle/Rds(on) bzw. hFE, Gehaeuse, 3,3-V-Logikpegel; LED: Farbe,\n"
+        "  Durchlassspannung, Nenn-/Maximalstrom, Bauform, adressierbar; Widerstand: Wert,\n"
+        "  Toleranz, Leistung, Bauform; Kondensator: Wert, Toleranz, Spannungsfestigkeit, Bauform;\n"
+        "  Sensor: Messgroesse, Schnittstelle, Versorgungsspannung, Messbereich/Genauigkeit,\n"
+        "  I2C-Adresse; Aktor: Art, Betriebsspannung, Strom/Leistung, Ansteuerung; Stecker/Kabel:\n"
+        "  Typ, Polzahl, Rastermass, Strombelastbarkeit. Missing Eckdaten: read them from the\n"
+        "  datasheet PDF and write them into description via set_electronics_component() -\n"
+        "  description should also note which datasheet the values came from.\n"
+        "  get_electronics_component() flags open steps in 'missing' ('datenblatt', 'bauteilart',\n"
+        "  'eckdaten_beschreibung') and, when Bauteilart is known and Eckdaten are missing, adds\n"
+        "  'eckdaten_felder' naming the expected values for that Bauteilart."
     ),
 )
 
