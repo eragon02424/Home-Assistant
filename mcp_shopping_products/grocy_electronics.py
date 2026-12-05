@@ -1,5 +1,5 @@
-"""Elektronik-Inventar in Grocy: Bauteilart, Datenblatt, Bestellnummer, Hersteller,
-Bezugsquelle, Enthaelt/Verbaut in.
+"""Elektronik-Inventar in Grocy: Bauteilart, Datenblatt, Eckdaten in der Beschreibung,
+Bestellnummer, Hersteller, Bezugsquelle, Enthaelt/Verbaut in.
 
 Grundsatz (Jonathan): ALLES laeuft ueber Tags, nicht ueber Produktgruppen. Elektronik-Produkte
 tragen den manuellen Tag "Elektronik" (grocy_tags.py) und werden darueber von allen
@@ -19,11 +19,23 @@ install(server) registriert:
     bzw. installed_in_add/installed_in_remove gepflegt - nie als ganzer Text neu geschrieben,
     die Gegenrichtung (A enthaelt B <=> B ist verbaut in A) wird automatisch mitgepflegt.
   * get_electronics_component: liest ein Bauteil komplett (per product_id oder name), loest
-    "Enthaelt"/"Verbaut in" zu id/name/bauteilart auf. Ohne product_id/name: Filterliste ueber
-    alle Elektronik-Produkte nach Bauteilart und/oder einem Namens-Suchbegriff.
+    "Enthaelt"/"Verbaut in" zu id/name/bauteilart auf und meldet in "missing", welche
+    Pflegeschritte offen sind. Ohne product_id/name: Filterliste ueber alle Elektronik-Produkte
+    nach Bauteilart und/oder einem Namens-Suchbegriff, ebenfalls mit "missing" je Treffer.
   * download_product_datasheet: Datenblatt per URL herunterladen und als Datei anhaengen
     (analog den Bild-Jobs in server.py), oder - wenn kein direkter Dateidownload moeglich ist
     (die URL liefert nur eine Webseite) - nur den Link hinterlegen.
+
+Datenblatt und Eckdaten (Jonathan): Jedes Bauteil hat ein Datenblatt (Datei und/oder Link) -
+das PDF ist die verbindliche Quelle fuer alle technischen Angaben. In der normalen
+Produktbeschreibung (description, NICHT ein eigenes Zusatzfeld) stehen die Eckdaten je
+Bauteilart, siehe ECKDATEN_FIELDS unten (z. B. Mikrocontroller: Familie, Versorgungsspannung,
+max. Strom je Pin/gesamt, Flash/RAM, Funk, Gehaeuse). Fehlen sie, holt sich der Aufrufer
+(Claude) die Werte aus dem Datenblatt (PDF) und traegt sie per set_electronics_component() in
+description ein; dort gehoert auch ein Hinweis, aus welchem Datenblatt die Werte stammen.
+get_electronics_component() meldet fehlende Schritte ueber "missing" (moegliche Werte:
+"datenblatt", "bauteilart", "eckdaten_beschreibung") und liefert bei bekannter Bauteilart und
+fehlenden Eckdaten zusaetzlich "eckdaten_felder" als Ausfuellhilfe.
 
 "Enthaelt"/"Verbaut in" (produkt_enthaelt / produkt_verbaut_in): je eine Zeile pro referenzierter
 Produkt-ID, z.B. "430". Das Lesen (_parse_id_list) versteht zur Sicherheit auch das fruehere
@@ -64,6 +76,21 @@ BAUTEILART_OPTIONS = [
     "Widerstand", "Kondensator", "Transistor/MOSFET", "Stecker/Kabel", "Sonstiges",
 ]
 
+# Eckdaten je Bauteilart, die in der Produktbeschreibung stehen sollen (Quelle: Datenblatt).
+# "Sonstiges" hat bewusst keine festen Eckdaten.
+ECKDATEN_FIELDS = {
+    "Mikrocontroller": "Familie, Versorgungsspannung, max. Strom je Pin/gesamt, Flash/RAM, Funk, Gehaeuse",
+    "Board": "Mikrocontroller, Regler (Typ + max. Strom), Eingangsspannung, nutzbare/Sonderpins, Abmessungen, Anschluss",
+    "Spannungsregler": "Typ, Ausgangsspannung, max. Strom, Eingangsbereich, Dropout/Wirkungsgrad, Gehaeuse",
+    "Sensor": "Messgroesse, Schnittstelle, Versorgungsspannung, Messbereich/Genauigkeit, I2C-Adresse",
+    "Aktor": "Art, Betriebsspannung, Strom/Leistung, Ansteuerung",
+    "LED": "Farbe, Durchlassspannung, Nenn-/Maximalstrom, Bauform, adressierbar",
+    "Widerstand": "Wert, Toleranz, Leistung, Bauform",
+    "Kondensator": "Wert, Toleranz, Spannungsfestigkeit, Bauform",
+    "Transistor/MOSFET": "Typ, max. Spannung/Strom, Gate-Schwelle/Rds(on) bzw. hFE, Gehaeuse, 3,3-V-Logikpegel",
+    "Stecker/Kabel": "Typ, Polzahl, Rastermass, Strombelastbarkeit",
+}
+
 # (Zusatzfeld, Beschriftung, bevorzugter Typ, Preset-Config oder None) - bei Ablehnung des
 # bevorzugten Typs durch Grocy faellt ensure_fields() auf "text-single-line" zurueck.
 FIELD_SPECS = [
@@ -79,6 +106,11 @@ FIELD_SPECS = [
 
 DATASHEET_MAX_BYTES = 20_000_000
 DATASHEET_EXTENSIONS = ("pdf", "jpg", "jpeg", "png", "webp", "doc", "docx")
+
+# Heuristik: unter dieser Laenge (Klartext ohne HTML) gilt die Beschreibung als "keine
+# Eckdaten enthalten" - kann nicht pruefen, OB die Werte stimmen, nur ob ueberhaupt
+# nennenswerter Text da ist.
+MIN_ECKDATEN_CHARS = 30
 
 _ID_LINE_RE = re.compile(r"^\s*(\d+)")
 
@@ -102,6 +134,19 @@ def _parse_id_list(value) -> list:
 
 def _format_id_list(ids: list) -> str:
     return "\n".join(str(i) for i in ids)
+
+
+def _missing_hints(prod: dict, uf: dict) -> list:
+    """Welche Pflegeschritte fehlen noch: 'datenblatt', 'bauteilart', 'eckdaten_beschreibung'."""
+    missing = []
+    if not ((uf.get(DATASHEET_FILE_FIELD) or "").strip() or (uf.get(DATASHEET_LINK_FIELD) or "").strip()):
+        missing.append("datenblatt")
+    bauteilart = uf.get(BAUTEILART_FIELD) or None
+    if not bauteilart:
+        missing.append("bauteilart")
+    if len(grocy_tags._plain(prod.get("description") or "")) < MIN_ECKDATEN_CHARS:
+        missing.append("eckdaten_beschreibung")
+    return missing
 
 
 def install(server):
@@ -216,6 +261,15 @@ def install(server):
         Zeitfenster fuer den Lebensmittel-Auto-Queue-Worker). Mindesthaltbarkeit beim Anlegen
         'laeuft nie ab'. bauteilart wird gegen eine feste Liste validiert (BAUTEILART_OPTIONS,
         siehe get_electronics_component() ohne Produkt fuer die erlaubten Werte).
+
+        description (das normale Grocy-Beschreibungsfeld, kein Zusatzfeld) sollte die Eckdaten
+        des Bauteils enthalten - siehe ECKDATEN_FIELDS je Bauteilart (z. B. Mikrocontroller:
+        Familie, Versorgungsspannung, max. Strom je Pin/gesamt, Flash/RAM, Funk, Gehaeuse).
+        Verbindliche Quelle fuer diese Werte ist immer das Datenblatt (PDF, Datei oder Link);
+        in der Beschreibung sollte stehen, aus welchem Datenblatt die Werte stammen. Fehlen die
+        Eckdaten, zuerst aus dem Datenblatt extrahieren und dann hier eintragen - siehe
+        get_electronics_component() fuer "missing"/"eckdaten_felder" als Hinweis, was noch fehlt.
+
         contains_add/contains_remove (dieses Bauteil enthaelt jene Produkt-IDs) und
         installed_in_add/installed_in_remove (dieses Bauteil ist in jenen Produkt-IDs verbaut)
         pflegen die Gegenrichtung automatisch mit (A enthaelt B <=> B ist verbaut in A);
@@ -269,16 +323,26 @@ def install(server):
                         if br.status_code != 200:
                             print(f"[Elektronik] Bestand fuer {product_id} fehlgeschlagen: {br.status_code}")
 
+            # Bestehendes Produkt (ueber product_id oder name gefunden): Beschreibung nur
+            # aendern, wenn explizit uebergeben (sonst bliebe sie unberuehrt). Beim Neuanlegen
+            # steht description bereits im create-Body oben, hier nichts mehr zu tun.
+            if description and not created:
+                dr = await grocy_put(client, f"/objects/products/{product_id}",
+                                     json_body={"description": description})
+                if dr.status_code not in (200, 204):
+                    return {"success": False, "product_id": product_id,
+                            "error": f"Grocy returned {dr.status_code} beim Setzen der Beschreibung"}
+
             index = await load_product_index(client)
             ref_ids = set((contains_add or []) + (contains_remove or [])
                           + (installed_in_add or []) + (installed_in_remove or []))
             if product_id in ref_ids:
                 return {"success": False, "product_id": product_id,
                         "error": "Produkt kann sich nicht selbst referenzieren."}
-            missing = sorted(ref_ids - set(index))
-            if missing:
+            missing_refs = sorted(ref_ids - set(index))
+            if missing_refs:
                 return {"success": False, "product_id": product_id,
-                        "error": f"Referenzierte Produkt-ID(s) existieren nicht: {missing}"}
+                        "error": f"Referenzierte Produkt-ID(s) existieren nicht: {missing_refs}"}
 
             extra = {}
             if bauteilart is not None:
@@ -309,6 +373,8 @@ def install(server):
         result = {"success": True, "product_id": product_id, "created": created}
         if extra:
             result["fields"] = extra
+        if description:
+            result["description"] = description
         if contains_ids is not None:
             result["contains"] = contains_ids
         if installed_in_ids is not None:
@@ -324,12 +390,17 @@ def install(server):
         search_term: str | None = None,
     ) -> dict:
         """Liest ein Elektronik-Bauteil komplett (per product_id ODER name): Bauteilart,
-        Hersteller, Bestellnummer, Bezugsquelle, Datenblatt (Datei und/oder Link) sowie
-        'Enthaelt'/'Verbaut in' aufgeloest (je Eintrag id, name, bauteilart).
+        Hersteller, Bestellnummer, Bezugsquelle, Datenblatt (Datei und/oder Link), Beschreibung
+        (soll die Eckdaten enthalten, siehe ECKDATEN_FIELDS) sowie 'Enthaelt'/'Verbaut in'
+        aufgeloest (je Eintrag id, name, bauteilart). "missing" listet offene Pflegeschritte:
+        'datenblatt' (keine Datei und kein Link), 'bauteilart' (nicht gesetzt),
+        'eckdaten_beschreibung' (Beschreibung zu kurz/leer - Werte aus dem Datenblatt holen und
+        per set_electronics_component() eintragen). Ist 'eckdaten_beschreibung' offen und die
+        Bauteilart bekannt, liefert 'eckdaten_felder' die fuer diese Bauteilart erwarteten Werte.
         Ohne product_id/name: Filterliste ueber alle Elektronik-Produkte (Tag 'Elektronik'),
         optional nach bauteilart (z. B. 'Spannungsregler', siehe BAUTEILART_OPTIONS fuer die
         erlaubten Werte) und/oder search_term (Teilstring im Namen, Gross-/Kleinschreibung
-        egal); liefert je Treffer id, name, bauteilart, verbaut_in."""
+        egal); liefert je Treffer id, name, bauteilart, verbaut_in, missing."""
         if bauteilart is not None and bauteilart not in BAUTEILART_OPTIONS:
             return {"error": f"Unbekannte Bauteilart '{bauteilart}'. Erlaubt: {BAUTEILART_OPTIONS}"}
 
@@ -358,15 +429,21 @@ def install(server):
                                    if p else None})
                     return out
 
-                return {"found": True, "product_id": product_id, "name": prod.get("name"),
-                        "bauteilart": uf.get(BAUTEILART_FIELD) or None,
-                        "hersteller": uf.get(MANUFACTURER_FIELD) or None,
-                        "bestellnummer": uf.get(ORDERNR_FIELD) or None,
-                        "bezugsquelle": uf.get(SOURCE_FIELD) or None,
-                        "datenblatt_datei": uf.get(DATASHEET_FILE_FIELD) or None,
-                        "datenblatt_link": uf.get(DATASHEET_LINK_FIELD) or None,
-                        "contains": resolve(_parse_id_list(uf.get(CONTAINS_FIELD))),
-                        "installed_in": resolve(_parse_id_list(uf.get(INSTALLED_IN_FIELD)))}
+                missing = _missing_hints(prod, uf)
+                result = {"found": True, "product_id": product_id, "name": prod.get("name"),
+                          "description": prod.get("description") or None,
+                          "bauteilart": uf.get(BAUTEILART_FIELD) or None,
+                          "hersteller": uf.get(MANUFACTURER_FIELD) or None,
+                          "bestellnummer": uf.get(ORDERNR_FIELD) or None,
+                          "bezugsquelle": uf.get(SOURCE_FIELD) or None,
+                          "datenblatt_datei": uf.get(DATASHEET_FILE_FIELD) or None,
+                          "datenblatt_link": uf.get(DATASHEET_LINK_FIELD) or None,
+                          "contains": resolve(_parse_id_list(uf.get(CONTAINS_FIELD))),
+                          "installed_in": resolve(_parse_id_list(uf.get(INSTALLED_IN_FIELD))),
+                          "missing": missing}
+                if "eckdaten_beschreibung" in missing and uf.get(BAUTEILART_FIELD) in ECKDATEN_FIELDS:
+                    result["eckdaten_felder"] = ECKDATEN_FIELDS[uf.get(BAUTEILART_FIELD)]
+                return result
 
             term = (search_term or "").strip().lower()
             results = []
@@ -380,7 +457,8 @@ def install(server):
                 if term and term not in (p.get("name") or "").lower():
                     continue
                 results.append({"id": p["id"], "name": p.get("name"), "bauteilart": art,
-                                "verbaut_in": _parse_id_list(uf.get(INSTALLED_IN_FIELD))})
+                                "verbaut_in": _parse_id_list(uf.get(INSTALLED_IN_FIELD)),
+                                "missing": _missing_hints(p, uf)})
         results.sort(key=lambda x: x["id"])
         return {"count": len(results), "results": results}
 
