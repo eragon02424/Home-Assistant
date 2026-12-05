@@ -313,7 +313,7 @@ def install(server):
         Liefert Produkte ohne Tag 'Stammdaten gepflegt' und ohne 'Eingriff erforderlich'
         (ueber dieselbe Tag-Liste wie list_products_by_tags, JOB_EXCLUDE_TAGS['name_review']
         zusaetzlich ausgeschlossen). Elektronik-Produkte (Tag 'Elektronik') laufen nicht ueber
-        diese Lebensmittel-Liste, sondern ueber create_electronics_product() / die
+        diese Lebensmittel-Liste, sondern ueber set_electronics_component() / die
         Elektronik-Werkzeuge."""
         rows = await collect("products", [], [TAG_MASTERDATA, TAG_INTERVENTION] + JOB_EXCLUDE_TAGS["name_review"], True)
         async with httpx.AsyncClient(timeout=30) as client:
