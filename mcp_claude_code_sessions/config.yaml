@@ -1,0 +1,70 @@
+name: "MCP Claude Code Sitzungen"
+description: "Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz (Linux und Windows). Pro Eintrag der Liste „sessions“ entsteht eine eigene Werkzeuggruppe <Prefix>_StartTask, _GetJobStatus, _GetJobLog, _ListJobs, _StopTask und _CheckLogin. Startet headless Claude-Code-Jobs (claude -p) per SSH, erkennt verlorene Jobs, prüft die Anmeldung und meldet sie in Home Assistant."
+version: "0.1.0"
+slug: "mcp_claude_code_sessions"
+init: false
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+host_network: true
+homeassistant_api: true
+watchdog: "tcp://[HOST]:[PORT:8777]"
+ports:
+  8777/tcp: 8777
+options:
+  sessions:
+    - prefix: "VisualStudio"
+      description: "Windows-VM mit Visual Studio (Claude Code mit --ide: Debugger, Test-Explorer, Code-Navigation)"
+      enabled: true
+      os: "windows"
+      host: "192.168.178.111"
+      port: 22
+      user: "User"
+      workspace_path: "C:\\Users\\User\\Desktop\\OpennessNeu"
+      claude_binary: "claude"
+      ide: true
+      key_path: "/config/mcp_vs_ssh/mcp_vs_key"
+      login_check_minutes: 10
+    - prefix: "SmartHome"
+      description: "Dauerhaft laufende Linux-VM für Home Assistant und ESPHome"
+      enabled: true
+      os: "linux"
+      host: "192.168.178.113"
+      port: 22
+      user: "eragon02424"
+      workspace_path: "/home/eragon02424/mcp_claude_code"
+      claude_binary: "/home/eragon02424/.npm-global/bin/claude"
+      key_path: "/config/.ssh/claude_speaker_assistant"
+      login_check_minutes: 10
+    - prefix: "KiCad"
+      description: "Linux-VM für KiCad-Platinendesign (noch nicht eingerichtet)"
+      enabled: false
+      os: "linux"
+      host: "0.0.0.0"
+      port: 22
+      user: "user"
+      workspace_path: "/home/user/kicad"
+      claude_binary: "claude"
+      login_check_minutes: 10
+schema:
+  sessions:
+    - prefix: "match(^[A-Za-z][A-Za-z0-9]*$)"
+      description: "str"
+      enabled: "bool"
+      os: "list(linux|windows)"
+      host: "str"
+      port: "port"
+      user: "str"
+      workspace_path: "str"
+      claude_binary: "str"
+      ide: "bool?"
+      key_path: "str?"
+      password: "password?"
+      host_fingerprint: "str?"
+      login_check_minutes: "int(1,1440)?"
+map:
+  - type: config
+    path: /config
+    read_only: true
