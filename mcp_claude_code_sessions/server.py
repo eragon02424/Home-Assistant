@@ -1,5 +1,5 @@
 """
-MCP Claude Code Sitzungen für Home Assistant v0.1.0
+MCP Claude Code Sitzungen für Home Assistant v0.1.1
 
 Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz. Ersetzt auf
 Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
@@ -76,7 +76,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-Version = "0.1.0"
+Version = "0.1.1"
 ListenPort = 8777
 ServerName = "MCP Claude Code Sitzungen"
 
@@ -433,6 +433,8 @@ class LinuxBackend:
             f"cd {Q(self.Session.WorkspacePath)} || {{ echo 'FEHLER: Arbeitsverzeichnis nicht erreichbar' > \"$JOB_DIR/output.jsonl\"; "
             "echo 'DONE:1' > \"$JOB_DIR/status.txt\"; exit 1; }\n"
             "echo $$ > \"$JOB_DIR/pid\"\n"
+            # Wurde der Job schon vor dem Start abgebrochen, nicht mehr loslaufen.
+            "if grep -q '^STOPPED' \"$JOB_DIR/status.txt\"; then exit 0; fi\n"
             f"{Q(self.Session.ClaudeBinary)} -p {ArgsText} < \"$JOB_DIR/prompt.txt\" > \"$JOB_DIR/output.jsonl\" 2>&1\n"
             "echo \"DONE:$?\" > \"$JOB_DIR/status.txt\"\n"
         )
@@ -541,6 +543,7 @@ class WindowsBackend:
             "try {\n"
             f"  $PID | Out-File -Encoding ascii -LiteralPath {P(JobDir + chr(92) + 'launcher_pid.txt')}\n"
             f"  'STEP: script started, pid=' + $PID | Out-File -Append -Encoding utf8 -LiteralPath {Output}\n"
+            f"  if ((Get-Content -Raw -LiteralPath {P(JobDir + chr(92) + 'status.txt')}) -like 'STOPPED*') {{ exit 0 }}\n"
             f"  Set-Location -LiteralPath {P(self.Session.WorkspacePath)}\n"
             f"  $ClaudeCommand = Get-Command {P(self.Session.ClaudeBinary)} -ErrorAction Stop\n"
             f"  Get-Content -Raw -Encoding UTF8 -LiteralPath {P(JobDir + chr(92) + 'prompt.txt')} "
@@ -632,7 +635,7 @@ class WindowsBackend:
         R = await self.RunPs(
             f"$Pf = {P(JobDir + chr(92) + 'launcher_pid.txt')}\n"
             f"$St = {P(JobDir + chr(92) + 'status.txt')}\n"
-            "if (Test-Path -LiteralPath $Pf) { $ProcessId = (Get-Content -Raw -LiteralPath $Pf).Trim(); taskkill /PID $ProcessId /T /F 2>&1 | Out-String } "
+            "if (Test-Path -LiteralPath $Pf) { $ProcessId = (Get-Content -Raw -LiteralPath $Pf).Trim(); (taskkill /PID $ProcessId /T /F 2>&1 | ForEach-Object { \"$_\" }) -join \"`n\" } "
             "else { 'keine pid-Datei' }\n"
             "if (-not ((Test-Path -LiteralPath $St) -and ((Get-Content -Raw -LiteralPath $St) -like 'DONE*'))) "
             "{ 'STOPPED' | Out-File -Encoding utf8 -LiteralPath $St }\n",
@@ -717,6 +720,7 @@ class SessionRuntime:
         self.Backend = WindowsBackend(self.Target) if Session.Os == "windows" else LinuxBackend(self.Target)
         self.LoginState: dict = {"LoggedIn": None, "CheckedAt": None, "Detail": "noch nicht geprüft"}
         self.NotifiedAt = 0.0
+        self.JobLoginError = ""
         self.NotificationId = f"mcp_claude_code_sessions_login_{Session.Prefix.lower()}"
 
     # Anmeldung ----------------------------------------------------------------
@@ -767,7 +771,12 @@ class SessionRuntime:
                 await self.ApplyLoginState(None, f"Antwort nicht lesbar: {Output[:300]}")
             else:
                 Data = json.loads(Output[Start:End + 1])
-                await self.ApplyLoginState(bool(Data.get("loggedIn")), f"authMethod={Data.get('authMethod')}")
+                LoggedIn = bool(Data.get("loggedIn"))
+                if LoggedIn and self.JobLoginError:
+                    # `claude auth status` prüft nur, ob Zugangsdaten vorliegen, nicht ob sie noch gültig sind.
+                    await self.ApplyLoginState(False, f"auth status meldet angemeldet, aber {self.JobLoginError}")
+                else:
+                    await self.ApplyLoginState(LoggedIn, f"authMethod={Data.get('authMethod')}")
         except Exception as Error:
             await self.ApplyLoginState(None, f"Prüfung fehlgeschlagen: {Error}")
         return dict(self.LoginState)
@@ -839,7 +848,12 @@ class SessionRuntime:
             if ExitCode != 0 and await self.Backend.HasLoginError(JobDir):
                 Result["login_error"] = True
                 Result["hint"] = "Claude Code ist in dieser Sitzung nicht (mehr) angemeldet – neu anmelden (siehe CheckLogin)."
-                await self.ApplyLoginState(False, "Anmeldefehler in einem Job erkannt")
+                self.JobLoginError = f"Job {JobId} scheiterte mit Anmeldefehler ({Now()})"
+                await self.ApplyLoginState(False, self.JobLoginError)
+            elif ExitCode == 0 and self.JobLoginError:
+                # Ein erfolgreicher Job beweist, dass die Anmeldung wieder funktioniert.
+                self.JobLoginError = ""
+                await self.ApplyLoginState(True, f"Job {JobId} erfolgreich")
         elif StatusRaw.startswith("STOPPED"):
             Result["status"] = "STOPPED"
         else:
@@ -870,6 +884,13 @@ class SessionRuntime:
 
     async def StopTask(self, JobId: str) -> dict:
         Job = await Registry.Get(self.Session.Prefix, JobId)
+        StatusRaw, PidState = await self.Backend.ReadState(Job["RemoteDir"])
+        if StatusRaw.startswith(("DONE", "STOPPED")) or PidState == "dead":
+            # Bereits beendet (oder LOST): nichts abbrechen und den Endzustand nicht überschreiben.
+            Status = StatusRaw.split(":", 1)[0] if StatusRaw.startswith(("DONE", "STOPPED")) else "LOST"
+            await self.Backend.Cleanup(JobId)
+            return {"success": True, "session": self.Session.Prefix, "job_id": JobId,
+                    "already_finished": True, "status": Status}
         Output = await self.Backend.StopJob(Job["RemoteDir"])
         await self.Backend.Cleanup(JobId)
         await Registry.Update(JobId, LastStatus="STOPPED")
