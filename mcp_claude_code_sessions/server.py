@@ -1,5 +1,5 @@
 """
-MCP Claude Code Sitzungen für Home Assistant v0.1.1
+MCP Claude Code Sitzungen für Home Assistant v0.2.0
 
 Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz. Ersetzt auf
 Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
@@ -8,7 +8,7 @@ Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
 Konfiguration: Liste „sessions“ in den Add-on-Optionen. Pro aktivem Eintrag
 entsteht eine fest verdrahtete Werkzeuggruppe mit dem Präfix des Eintrags:
   <Prefix>_StartTask, <Prefix>_GetJobStatus, <Prefix>_GetJobLog,
-  <Prefix>_ListJobs, <Prefix>_StopTask, <Prefix>_CheckLogin
+  <Prefix>_ListJobs, <Prefix>_StopTask, <Prefix>_CheckLogin, <Prefix>_Login
 Es gibt bewusst keinen Ziel-Parameter und keine Auswahl-Liste: Host, Port,
 Benutzer, Schlüssel und Arbeitsordner stehen nur in der Konfiguration.
 
@@ -76,7 +76,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-Version = "0.1.1"
+Version = "0.2.0"
 ListenPort = 8777
 ServerName = "MCP Claude Code Sitzungen"
 
@@ -104,6 +104,12 @@ ResumePattern = re.compile(r"^[a-f0-9-]{8,64}$")
 PermissionModes = {"default", "acceptEdits", "bypassPermissions", "plan"}
 LoginErrorPattern = "OAuth session expired|Failed to authenticate|Please run /login|authentication_error"
 MaxPrefixLength = 40  # Werkzeugnamen dürfen höchstens 64 Zeichen lang sein
+LoginTimeoutSeconds = 300  # so lange wartet ein Anmeldevorgang auf den Code (Vorgabe Jonathan: 5 min)
+LoginLinkWaitSeconds = 45  # so lange wird auf den Anmelde-Link in der Ausgabe gewartet
+LoginCodeWaitSeconds = 60  # so lange wird nach der Code-Eingabe auf das Ende von claude gewartet
+LoginUrlPattern = re.compile(r"https://\S+/oauth/authorize\?[^\s\x07\x1b]+")
+LoginCodePattern = re.compile(r"^[A-Za-z0-9_\-#.~+/=]{8,512}$")
+TerminalControlPattern = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>]")
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 
@@ -348,38 +354,43 @@ class SshTarget:
         Log.error(self.LastHostKeyError)
         return False
 
+    async def OpenConnection(self) -> asyncssh.SSHClientConnection:
+        """Baut eine neue SSH-Verbindung mit Fingerabdruck-Prüfung auf (ohne sie zu merken)."""
+        S = self.Session
+        self.LastHostKeyError = ""
+        Log.info("[%s] SSH: Verbindungsaufbau zu %s@%s:%s ...", S.Prefix, S.User, S.Host, S.Port)
+        Options = dict(
+            host=S.Host,
+            port=S.Port,
+            username=S.User,
+            client_keys=[self.KeyFile],
+            password=S.Password or None,
+            agent_path=None,
+            known_hosts=([], [], []),
+            client_factory=lambda: PinningClient(self),
+            connect_timeout=ConnectTimeoutSeconds,
+            login_timeout=ConnectTimeoutSeconds,
+        )
+        try:
+            Connection = await asyncssh.connect(**Options)
+        except asyncssh.HostKeyNotVerifiable as Error:
+            raise RuntimeError(self.LastHostKeyError or f"[{S.Prefix}] Host-Schlüssel nicht vertrauenswürdig: {Error}") from Error
+        except asyncssh.PermissionDenied as Error:
+            raise RuntimeError(
+                f"[{S.Prefix}] Anmeldung an {S.User}@{S.Host} abgelehnt: Schlüssel {self.KeyFile} ist auf der VM nicht eingetragen ({Error})."
+            ) from Error
+        except (asyncio.TimeoutError, OSError, asyncssh.Error) as Error:
+            raise RuntimeError(
+                f"[{S.Prefix}] VM {S.Host}:{S.Port} nicht erreichbar ({type(Error).__name__}: {Error}). Läuft die VM?"
+            ) from Error
+        Log.info("[%s] SSH: verbunden", S.Prefix)
+        return Connection
+
     async def Connect(self) -> asyncssh.SSHClientConnection:
         async with self.Lock:
             if self.Connection is not None and not self.Connection.is_closed():
                 return self.Connection
-            S = self.Session
-            self.LastHostKeyError = ""
-            Log.info("[%s] SSH: Verbindungsaufbau zu %s@%s:%s ...", S.Prefix, S.User, S.Host, S.Port)
-            Options = dict(
-                host=S.Host,
-                port=S.Port,
-                username=S.User,
-                client_keys=[self.KeyFile],
-                password=S.Password or None,
-                agent_path=None,
-                known_hosts=([], [], []),
-                client_factory=lambda: PinningClient(self),
-                connect_timeout=ConnectTimeoutSeconds,
-                login_timeout=ConnectTimeoutSeconds,
-            )
-            try:
-                self.Connection = await asyncssh.connect(**Options)
-            except asyncssh.HostKeyNotVerifiable as Error:
-                raise RuntimeError(self.LastHostKeyError or f"[{S.Prefix}] Host-Schlüssel nicht vertrauenswürdig: {Error}") from Error
-            except asyncssh.PermissionDenied as Error:
-                raise RuntimeError(
-                    f"[{S.Prefix}] Anmeldung an {S.User}@{S.Host} abgelehnt: Schlüssel {self.KeyFile} ist auf der VM nicht eingetragen ({Error})."
-                ) from Error
-            except (asyncio.TimeoutError, OSError, asyncssh.Error) as Error:
-                raise RuntimeError(
-                    f"[{S.Prefix}] VM {S.Host}:{S.Port} nicht erreichbar ({type(Error).__name__}: {Error}). Läuft die VM?"
-                ) from Error
-            Log.info("[%s] SSH: verbunden", S.Prefix)
+            self.Connection = await self.OpenConnection()
             return self.Connection
 
     async def Run(self, Command: str, Timeout: int = 30) -> asyncssh.SSHCompletedProcess:
@@ -496,6 +507,9 @@ class LinuxBackend:
     async def LoginStatusText(self) -> str:
         R = await self.Target.Run(f"{ShellQuote(self.Session.ClaudeBinary)} auth status < /dev/null 2>&1", 45)
         return (R.stdout or "").strip()
+
+    def LoginCommand(self) -> str:
+        return f"{ShellQuote(self.Session.ClaudeBinary)} auth login --claudeai"
 
     def LoginHint(self) -> str:
         S = self.Session
@@ -658,6 +672,12 @@ class WindowsBackend:
         )
         return (R.stdout or "").strip() or (R.stderr or "").strip()
 
+    def LoginCommand(self) -> str:
+        Binary = self.Session.ClaudeBinary
+        if " " in Binary:
+            Binary = f'"{Binary}"'
+        return f"{Binary} auth login --claudeai"
+
     def LoginHint(self) -> str:
         S = self.Session
         return (f"auf der Windows-VM ({S.Host}) als {S.User} ein Terminal öffnen, `claude` starten und /login ausführen, "
@@ -722,6 +742,7 @@ class SessionRuntime:
         self.NotifiedAt = 0.0
         self.JobLoginError = ""
         self.NotificationId = f"mcp_claude_code_sessions_login_{Session.Prefix.lower()}"
+        self.Login = LoginFlow(self)
 
     # Anmeldung ----------------------------------------------------------------
 
@@ -902,6 +923,177 @@ class SessionRuntime:
         return {"success": True, "session": self.Session.Prefix, "jobs": Ordered}
 
 
+# ── Anmeldung über das Werkzeug <Prefix>_Login ───────────────────────────────
+# Streng nach Vorgabe: erst ohne Code aufrufen (liefert den Link), dann genau einmal mit Code.
+# Zweimal ohne Code, Code ohne offenen Vorgang oder ein zweiter Code werden abgelehnt.
+# Ohne Code innerhalb von LoginTimeoutSeconds wird der Vorgang abgebrochen.
+# Der Vorgang hat eine eigene SSH-Verbindung mit Terminal; wird sie geschlossen, endet auch
+# `claude auth login` auf der VM.
+
+def CleanTerminalText(Text: str) -> str:
+    return TerminalControlPattern.sub("", Text).replace("\r", "")
+
+
+class LoginFlow:
+    def __init__(self, Runtime: "SessionRuntime"):
+        self.Runtime = Runtime
+        self.Lock = asyncio.Lock()
+        self.Connection: asyncssh.SSHClientConnection | None = None
+        self.Process = None
+        self.Output = ""
+        self.ReaderTask: asyncio.Task | None = None
+        self.TimeoutTask: asyncio.Task | None = None
+        self.StartedAt = 0.0
+
+    @property
+    def Prefix(self) -> str:
+        return self.Runtime.Session.Prefix
+
+    def IsOpen(self) -> bool:
+        return self.Process is not None
+
+    async def ReadOutput(self) -> None:
+        try:
+            while True:
+                Chunk = await self.Process.stdout.read(4096)
+                if not Chunk:
+                    break
+                self.Output += Chunk
+        except Exception:
+            pass
+
+    async def Close(self, Reason: str) -> None:
+        """Schließt den Vorgang vollständig (Zeitgrenze, Leser, SSH-Verbindung)."""
+        if self.TimeoutTask and self.TimeoutTask is not asyncio.current_task():
+            self.TimeoutTask.cancel()
+        if self.ReaderTask:
+            self.ReaderTask.cancel()
+        if self.Connection is not None:
+            try:
+                self.Connection.close()
+                await asyncio.wait_for(self.Connection.wait_closed(), timeout=10)
+            except Exception:
+                pass
+        if self.Process is not None:
+            Log.info("[%s] Anmeldevorgang geschlossen: %s", self.Prefix, Reason)
+        self.Connection = None
+        self.Process = None
+        self.ReaderTask = None
+        self.TimeoutTask = None
+        self.Output = ""
+        self.StartedAt = 0.0
+
+    async def ExpireAfterTimeout(self) -> None:
+        await asyncio.sleep(LoginTimeoutSeconds)
+        async with self.Lock:
+            if self.IsOpen():
+                await self.Close(f"kein Code innerhalb von {LoginTimeoutSeconds} s – abgebrochen")
+
+    async def Handle(self, Code: str) -> dict:
+        async with self.Lock:
+            if not Code.strip():
+                return await self.Begin()
+            return await self.Finish(Code)
+
+    async def Begin(self) -> dict:
+        if self.IsOpen():
+            Remaining = max(0, int(LoginTimeoutSeconds - (time.time() - self.StartedAt)))
+            raise ValueError(
+                f"Es läuft bereits ein Anmeldevorgang für {self.Prefix} (noch {Remaining} s gültig). "
+                "Ein zweiter Link wird nicht ausgegeben: jetzt den Code mit dem Parameter Code übergeben "
+                "oder warten, bis der Vorgang abläuft, und dann neu ohne Code aufrufen."
+            )
+        Command = self.Runtime.Backend.LoginCommand()
+        Log.info("[%s] Anmeldevorgang wird gestartet: %s", self.Prefix, Command)
+        self.Connection = await self.Runtime.Target.OpenConnection()
+        try:
+            self.Process = await self.Connection.create_process(Command, term_type="xterm", term_size=(2000, 50))
+            self.Output = ""
+            self.StartedAt = time.time()
+            self.ReaderTask = asyncio.create_task(self.ReadOutput())
+            Url = None
+            Deadline = time.time() + LoginLinkWaitSeconds
+            while time.time() < Deadline:
+                Text = CleanTerminalText(self.Output)
+                Match = LoginUrlPattern.search(Text)
+                if Match and "Paste code" in Text:
+                    Url = Match.group(0)
+                    break
+                if self.ReaderTask.done():
+                    break
+                await asyncio.sleep(0.5)
+            if not Url:
+                Excerpt = CleanTerminalText(self.Output)[-800:].strip() or "(keine Ausgabe)"
+                raise RuntimeError(
+                    f"[{self.Prefix}] Claude Code hat innerhalb von {LoginLinkWaitSeconds} s keinen Anmelde-Link "
+                    f"mit Code-Abfrage ausgegeben. Ausgabe: {Excerpt}"
+                )
+        except Exception:
+            await self.Close("Start fehlgeschlagen")
+            raise
+        self.TimeoutTask = asyncio.create_task(self.ExpireAfterTimeout())
+        Log.info("[%s] Anmelde-Link ausgegeben, wartet bis zu %s s auf den Code.", self.Prefix, LoginTimeoutSeconds)
+        return {
+            "success": True,
+            "session": self.Prefix,
+            "login_url": Url,
+            "expires_in_seconds": LoginTimeoutSeconds,
+            "next_step": (
+                f"Open login_url, sign in, copy the code shown on the page and call {self.Prefix}_Login "
+                "again with Code=<that code>. The code can be passed only once; the process is closed afterwards."
+            ),
+        }
+
+    async def Finish(self, Code: str) -> dict:
+        if not self.IsOpen():
+            raise ValueError(
+                f"Kein Anmeldevorgang für {self.Prefix} offen (nie gestartet, abgelaufen oder bereits mit einem "
+                "Code abgeschlossen). Zuerst ohne Code aufrufen, um einen neuen Link zu bekommen."
+            )
+        CleanCode = re.sub(r"\s+", "", Code)
+        if not LoginCodePattern.match(CleanCode):
+            await self.Close("Code mit ungültigem Format übergeben")
+            raise ValueError(
+                "Der Code hat kein gültiges Format (erlaubt: Buchstaben, Ziffern und _-#.~+/=, 8–512 Zeichen). "
+                "Der Anmeldevorgang ist geschlossen; neu ohne Code aufrufen."
+            )
+        Log.info("[%s] Code erhalten (%s Zeichen), wird an Claude Code übergeben.", self.Prefix, len(CleanCode))
+        Before = len(self.Output)
+        try:
+            self.Process.stdin.write(CleanCode + "\r")
+            Deadline = time.time() + LoginCodeWaitSeconds
+            while time.time() < Deadline and not self.ReaderTask.done():
+                After = CleanTerminalText(self.Output[Before:])
+                # Fragt Claude Code erneut nach dem Code, war er falsch: nicht bis zur Zeitgrenze warten.
+                if re.search(r"(?i)paste code|invalid|error|failed", After) and time.time() - Deadline + LoginCodeWaitSeconds > 3:
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(1)
+            Answer = CleanTerminalText(self.Output[Before:]).replace(CleanCode, "<Code>").strip()
+            ExitStatus = self.Process.exit_status if self.ReaderTask.done() else None
+        finally:
+            await self.Close("Code übergeben")
+        State = await self.Runtime.CheckLogin()
+        LoggedIn = State.get("LoggedIn") is True
+        if LoggedIn:
+            # Erfolgreich angemeldet: alten Anmeldefehler aus Jobs vergessen und Meldung in HA entfernen.
+            self.Runtime.JobLoginError = ""
+            await self.Runtime.ApplyLoginState(True, "nach Anmeldung über Login-Werkzeug")
+        return {
+            "success": LoggedIn,
+            "session": self.Prefix,
+            "logged_in": State.get("LoggedIn"),
+            "detail": State.get("Detail"),
+            "claude_exit_status": ExitStatus,
+            "claude_output": Answer[-1000:],
+            "hint": (
+                "Angemeldet. Ein kurzer Testjob bestätigt, dass Aufträge wieder laufen."
+                if LoggedIn else
+                f"Anmeldung nicht bestätigt. Der Vorgang ist geschlossen; für einen neuen Versuch {self.Prefix}_Login ohne Code aufrufen."
+            ),
+        }
+
+
 # ── MCP SDK 2.x: Fehlermeldungen sichtbar machen ─────────────────────────────
 # Ohne diesen Wrapper sieht das Modell bei normalen Ausnahmen nur
 # "Error executing tool <name>" statt der eigentlichen Ursache.
@@ -954,6 +1146,9 @@ def RegisterSessionTools(Server: MCPServer, Runtime: SessionRuntime) -> list[str
     async def StopTask(JobId: str) -> dict:
         return await Runtime.StopTask(JobId)
 
+    async def Login(Code: str = "") -> dict:
+        return await Runtime.Login.Handle(Code)
+
     async def CheckLogin() -> dict:
         State = await Runtime.CheckLogin()
         return {"success": True, "session": S.Prefix, "logged_in": State["LoggedIn"],
@@ -980,6 +1175,12 @@ def RegisterSessionTools(Server: MCPServer, Runtime: SessionRuntime) -> list[str
         ("CheckLogin", CheckLogin,
          f"{Machine} Check now whether Claude Code on this machine is logged in. logged_in is true, false or null "
          "(null = unknown, e.g. machine unreachable; see detail). If false, Home Assistant shows a notification."),
+        ("Login", Login,
+         f"{Machine} Log Claude Code on this machine in to the owner's Claude account, strictly in two steps. "
+         "Step 1: call WITHOUT Code -> returns login_url (valid 5 minutes); give it to the user. "
+         "Step 2: the user opens the link, signs in and copies the code shown; call again ONCE with Code=<that code>. "
+         "Rejected: a second call without Code while a login is pending, a Code without a pending login, and a second Code. "
+         "Without a Code within 5 minutes the login is aborted and must be requested again."),
     ]
     Names = []
     for Suffix, Function, Description in Definitions:
@@ -1031,7 +1232,7 @@ async def Main(Sessions: list[SessionConfig]) -> None:
         instructions=(
             "Starts and monitors headless Claude Code jobs (claude -p) on the owner's machines. "
             "Each machine has its own fixed tool group named <Session>_StartTask, _GetJobStatus, _GetJobLog, "
-            "_ListJobs, _StopTask and _CheckLogin. Pick the group by its description; there is no target parameter. "
+            "_ListJobs, _StopTask, _CheckLogin and _Login. Pick the group by its description; there is no target parameter. "
             "Sessions: " + "; ".join(f"{S.Prefix} = {S.Description}" for S in Sessions if S.Enabled)
         ),
     )

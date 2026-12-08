@@ -14,6 +14,7 @@ Pro aktivem Eintrag der Liste `sessions` entsteht eine eigene Werkzeuggruppe. Da
 | `<Prefix>_ListJobs` | Jobs dieser Sitzung, neueste zuerst (bleibt über Neustarts erhalten) |
 | `<Prefix>_StopTask` | Job abbrechen |
 | `<Prefix>_CheckLogin` | Prüfen, ob Claude Code auf dem Rechner angemeldet ist |
+| `<Prefix>_Login` | Claude Code auf dem Rechner anmelden: erst ohne `Code` (liefert den Anmelde-Link), dann genau einmal mit `Code` |
 
 Es gibt keinen Ziel-Parameter. Host, Port, Benutzer, Schlüssel und Arbeitsordner stehen nur in der Konfiguration. Die Beschreibung des Eintrags steht in jeder Werkzeugbeschreibung der Gruppe.
 
@@ -38,6 +39,19 @@ sessions:
 ```
 
 Neue Sitzung: Eintrag in der Liste ergänzen und das Add-on neu starten.
+
+## Anmeldung über den Chat (`<Prefix>_Login`)
+
+1. `<Prefix>_Login` ohne Parameter aufrufen. Das Add-on startet auf der VM `claude auth login --claudeai` in einer eigenen SSH-Sitzung mit Terminal und gibt den Anmelde-Link zurück.
+2. Link öffnen, mit dem Claude-Konto anmelden, den angezeigten Code kopieren.
+3. `<Prefix>_Login` mit `Code=<Code>` aufrufen. Das Add-on gibt den Code ein, schließt den Vorgang und prüft mit `claude auth status`. Bei Erfolg verschwindet die Benachrichtigung „Claude Code neu anmelden“.
+
+Strenge Regeln:
+- Nur die Reihenfolge „erst ohne Code, dann einmal mit Code“ ist erlaubt.
+- Abgelehnt werden: ein zweiter Aufruf ohne Code, solange ein Vorgang offen ist; ein Code ohne offenen Vorgang; ein zweiter Code.
+- Ein Code mit ungültigem Format wird nicht weitergegeben und schließt den Vorgang.
+- Kommt innerhalb von 5 Minuten kein Code, wird der Vorgang abgebrochen und die SSH-Sitzung geschlossen. Damit endet auch `claude auth login` auf der VM.
+- Startet das Add-on neu, ist ein offener Vorgang verloren.
 
 ## Sicherheit
 
