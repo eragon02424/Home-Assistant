@@ -1,5 +1,5 @@
 """
-MCP Claude Code Sitzungen für Home Assistant v0.2.3
+MCP Claude Code Sitzungen für Home Assistant v0.2.4
 
 Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz. Ersetzt auf
 Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
@@ -76,7 +76,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-Version = "0.2.3"
+Version = "0.2.4"
 ListenPort = 8777
 ServerName = "MCP Claude Code Sitzungen"
 
@@ -1239,6 +1239,28 @@ def LoadAndValidate() -> list[SessionConfig]:
     return Sessions
 
 
+class GracefulServer(uvicorn.Server):
+    """Schließt beim Herunterfahren offene Anmeldevorgänge.
+
+    uvicorn löst nach dem eigenen Herunterfahren das Beenden-Signal erneut aus; Code nach
+    serve() läuft dann nicht mehr. Deshalb geschieht das Aufräumen hier in shutdown().
+    """
+
+    def __init__(self, Config: uvicorn.Config, Runtimes: list[SessionRuntime]):
+        super().__init__(Config)
+        self.Runtimes = Runtimes
+
+    async def shutdown(self, sockets=None) -> None:
+        # Offene Anmeldevorgänge sauber schließen, sonst bleibt unter Windows conhost.exe zurück.
+        Closing = [R.Login.Close("Add-on wird beendet") for R in self.Runtimes if R.Login.IsOpen()]
+        if Closing:
+            try:
+                await asyncio.wait_for(asyncio.gather(*Closing, return_exceptions=True), timeout=8)
+            except Exception as Error:
+                Log.warning("Anmeldevorgänge beim Beenden nicht vollständig geschlossen: %s", Error)
+        await super().shutdown(sockets=sockets)
+
+
 async def Main(Sessions: list[SessionConfig]) -> None:
     global Registry
     Registry = JobRegistry(JobsFile)
@@ -1274,7 +1296,7 @@ async def Main(Sessions: list[SessionConfig]) -> None:
     App.add_middleware(TokenAuthMiddleware)
     Log.info("%s v%s auf Port %s, Token-Prüfung %s", ServerName, Version, ListenPort, "an" if Token else "aus")
 
-    UvicornServer = uvicorn.Server(uvicorn.Config(App, host="0.0.0.0", port=ListenPort, log_level="warning"))
+    UvicornServer = GracefulServer(uvicorn.Config(App, host="0.0.0.0", port=ListenPort, log_level="warning"), Runtimes)
     # Jede Sitzung prüft unabhängig; versetzter Start, damit nicht alle VMs gleichzeitig angefragt werden.
     LoginTasks = [asyncio.create_task(R.LoginLoop(15 + 5 * Index)) for Index, R in enumerate(Runtimes)]
     try:
@@ -1282,12 +1304,6 @@ async def Main(Sessions: list[SessionConfig]) -> None:
     finally:
         for Task in LoginTasks:
             Task.cancel()
-        # Offene Anmeldevorgänge sauber schließen (Neustart/Update), sonst bleibt unter Windows conhost.exe zurück.
-        for R in Runtimes:
-            try:
-                await asyncio.wait_for(R.Login.Close("Add-on wird beendet"), timeout=10)
-            except Exception as Error:
-                Log.warning("[%s] Anmeldevorgang beim Beenden nicht sauber geschlossen: %s", R.Session.Prefix, Error)
 
 
 if __name__ == "__main__":
