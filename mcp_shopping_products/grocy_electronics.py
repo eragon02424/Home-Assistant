@@ -503,3 +503,19 @@ def install(server):
                 return {"success": False, "error": f"Grocy returned {fr.status_code}"}
         return {"success": True, "product_id": product_id, "stored_as": "file",
                 "filename": filename, "url": url}
+
+    # ── Aufraeum-Hook fuer server.delete_product() ───────────────────────────
+    async def _cleanup_product_references(client, deleted_product_id: int):
+        """Entfernt deleted_product_id aus 'Enthaelt'/'Verbaut in' aller anderen Produkte,
+        damit nach dem Loeschen keine toten IDs stehen bleiben."""
+        index = await load_product_index(client)
+        for field in (CONTAINS_FIELD, INSTALLED_IN_FIELD):
+            for p in index.values():
+                if p["id"] == deleted_product_id:
+                    continue
+                ids = _parse_id_list((p.get("userfields") or {}).get(field))
+                if deleted_product_id in ids:
+                    await write_id_field(client, p["id"], field,
+                                         [i for i in ids if i != deleted_product_id])
+
+    server._product_delete_hook = _cleanup_product_references

@@ -31,7 +31,7 @@ LOCATION_ID = int(os.environ.get("GROCY_LOCATION_ID", "2"))
 QU_PURCHASE = int(os.environ.get("GROCY_QU_PURCHASE", "2"))
 QU_STOCK = int(os.environ.get("GROCY_QU_STOCK", "2"))
 
-VERSION = "3.22.0"
+VERSION = "3.23.0"
 DATA_DIR = "/data"
 IMAGE_JOBS_FILE = f"{DATA_DIR}/image_jobs.json"
 LOOKUP_PENDING_FILE = f"{DATA_DIR}/lookup_pending.json"
@@ -55,6 +55,11 @@ NOTIFY_AFTER_ATTEMPTS = 3  # After this many failures, set needs_user_decision=t
 _image_trigger = threading.Event()
 _lookup_trigger = threading.Event()
 _last_image_result: dict = {}
+
+# Von grocy_electronics.install() gesetzt: async fn(client, product_id) raeumt
+# Elektronik-Querverweise (Enthaelt/Verbaut in) anderer Produkte auf ein geloeschtes
+# Produkt auf. Bleibt None, falls das Modul nicht eingehaengt ist.
+_product_delete_hook = None
 
 # Token-API des OneDrive SyncServers (Rezeptfotos per Dateiname)
 onedrive = OneDriveClient(os.environ.get("ONEDRIVE_API_URL", ""), os.environ.get("ONEDRIVE_TOKEN", ""))
@@ -104,6 +109,11 @@ def add_image_job(job: dict):
 def remove_image_job(job_id: str):
     save_image_jobs([j for j in load_image_jobs() if j.get("id") != job_id])
 
+def remove_image_jobs_for_product(product_id: int):
+    """Entfernt offene Bild-Jobs eines Produkts (fuer delete_product)."""
+    save_image_jobs([j for j in load_image_jobs()
+                     if not (j.get("type") == "product_image" and j.get("grocy_id") == product_id)])
+
 
 # ── lookup helpers ───────────────────────────────────
 
@@ -135,6 +145,10 @@ def save_lookup_done(items):
 
 def remove_lookup_done(job_id: str):
     save_lookup_done([i for i in load_lookup_done() if i.get("id") != job_id])
+
+def remove_lookup_done_for_product(product_id: int):
+    """Entfernt abgeschlossene Lookup-Jobs eines Produkts (fuer delete_product)."""
+    save_lookup_done([i for i in load_lookup_done() if i.get("product_id") != product_id])
 
 def load_search_terms() -> dict:
     return _load_json(SEARCH_TERMS_FILE, {})
@@ -519,7 +533,11 @@ mcp = MCPServer(
         "   gepflegt', which queues the product for the image lookup)\n"
         "2. get_products_for_lookup_decision() -> set_lookup_decision() or skip_lookup_job()\n"
         "3. get_products_pending_lookup() - INFO ONLY\n"
-        "MERGE (real duplicates only): merge_products(product_id_to_remove, product_id_to_keep).\n\n"
+        "MERGE (real duplicates only): merge_products(product_id_to_remove, product_id_to_keep).\n"
+        "DELETE (irreversible): delete_product(product_id, confirm_name) - confirm_name must match\n"
+        "  the CURRENT product name exactly. Rejects if used in a recipe or still in stock (stated\n"
+        "  in the error); shopping list entries are removed first. After success, store the returned\n"
+        "  'stammdaten' in Second Brain 'privat' under wiki/protokolle/grocy.md.\n\n"
         "STUCK JOBS: list_image_jobs() shows needs_user_decision=true jobs. The worker STILL RETRIES\n"
         "  these every minute. Inform the user of the error and the bildname/URL.\n"
         "  dismiss_failed_image_job(job_id) only removes a job if the user explicitly asks.\n"
@@ -1003,6 +1021,174 @@ async def find_recipes_by_product(product_id: int) -> dict:
                     "qu_id": pos.get("qu_id"), "unit_name": unit_names.get(pos.get("qu_id"))}
                    for pos in pr.json()]
         return {"count": len(results), "results": results}
+
+
+@mcp.tool()
+async def delete_product(product_id: int, confirm_name: str) -> dict:
+    """Loescht ein Grocy-Produkt UNWIDERRUFLICH - nur nach gruendlicher Pruefung, alle
+    Pruefungen laufen vor der ersten Aenderung (kein halb geloeschter Zustand bei Fehlern).
+
+    Sperren (jede fuer sich lehnt ab, nichts wird geaendert):
+    - confirm_name muss exakt dem AKTUELLEN Produktnamen entsprechen (Tippschutz).
+    - Produkt wird in einem Rezept verwendet (wie find_recipes_by_product) -> abgelehnt,
+      Rezept-IDs und -Namen werden genannt.
+    - Bestand > 0 -> abgelehnt, Menge wird genannt.
+    Danach:
+    - Steht das Produkt auf der Einkaufsliste, werden diese Eintraege VOR dem Produkt
+      geloescht (IDs stehen in der Antwort).
+    - Lehnt Grocy das Loeschen selbst ab (z. B. Buchungshistorie/Abhaengigkeiten), wird
+      Grocys Fehlermeldung unveraendert durchgereicht.
+    - Ist Grocy nicht erreichbar (Timeout), wird nichts geaendert.
+    - product_id existiert nicht (mehr) -> klare Fehlermeldung (auch bei doppeltem Aufruf).
+    Nach erfolgreichem Loeschen werden add-on-eigene Daten zu diesem Produkt aufgeraeumt
+    (offene Bild-/Lookup-Jobs, lokaler Suchbegriff, Elektronik-Querverweise anderer Produkte
+    auf dieses - siehe grocy_electronics.py).
+
+    WICHTIG fuer den Aufrufer (Claude): nach erfolgreichem Loeschen MUSS die zurueckgegebene
+    'stammdaten' (vollstaendig: Beschreibung, Gruppe, Lagerort, Einheiten, Barcodes, Tags,
+    Zusatzfelder) im Second Brain 'privat' in wiki/protokolle/grocy.md dauerhaft abgelegt
+    werden, damit das Produkt im Zweifel originalgetreu neu angelegt werden kann."""
+    if not isinstance(product_id, int) or isinstance(product_id, bool) or product_id <= 0:
+        return {"success": False, "error": "product_id muss eine positive ganze Zahl sein."}
+    if not (confirm_name or "").strip():
+        return {"success": False, "error": "confirm_name darf nicht leer sein."}
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            # -- Produkt laden (F4/F6: existiert es ueberhaupt noch?) --
+            pr = await grocy_get(client, f"/objects/products/{product_id}")
+            if pr.status_code == 404:
+                return {"success": False,
+                        "error": f"Produkt {product_id} nicht gefunden (existiert nicht oder nicht mehr)."}
+            if pr.status_code != 200:
+                return {"success": False, "error": f"Grocy returned {pr.status_code}: {pr.text[:150]}"}
+            prod = pr.json()
+            current_name = prod.get("name") or ""
+
+            # -- F8: confirm_name muss exakt passen --
+            if confirm_name != current_name:
+                return {"success": False,
+                        "error": f"confirm_name stimmt nicht mit dem aktuellen Produktnamen ueberein "
+                                 f"(aktueller Name: '{current_name}'). Loeschen abgelehnt."}
+
+            # -- F1: wird das Produkt in einem Rezept verwendet? --
+            rpr = await grocy_get(client, "/objects/recipes_pos", params={"query[]": f"product_id={product_id}"})
+            if rpr.status_code != 200:
+                return {"success": False, "error": f"Grocy returned {rpr.status_code} beim Pruefen der Rezepte."}
+            positions = rpr.json()
+            if positions:
+                recipes_r = await grocy_get(client, "/objects/recipes")
+                recipe_names = ({rec["id"]: rec.get("name") for rec in recipes_r.json()}
+                                if recipes_r.status_code == 200 else {})
+                used_in = sorted({(pos["recipe_id"], recipe_names.get(pos["recipe_id"])) for pos in positions})
+                return {"success": False,
+                        "error": "Produkt wird in Rezept(en) verwendet, Loeschen abgelehnt.",
+                        "recipes": [{"recipe_id": rid, "name": rname} for rid, rname in used_in]}
+
+            # -- F2: Bestand > 0? --
+            stock_amount = 0.0
+            sr = await grocy_get(client, f"/stock/products/{product_id}")
+            if sr.status_code == 200:
+                stock_amount = float(sr.json().get("stock_amount") or 0)
+            elif sr.status_code != 404:
+                return {"success": False, "error": f"Grocy returned {sr.status_code} beim Pruefen des Bestands."}
+            if stock_amount > 0:
+                return {"success": False,
+                        "error": f"Produkt hat noch Bestand ({stock_amount}), Loeschen abgelehnt."}
+
+            # -- F3: steht das Produkt auf der Einkaufsliste? (nur ermitteln, noch nichts aendern) --
+            slr = await grocy_get(client, "/objects/shopping_list", params={"query[]": f"product_id={product_id}"})
+            if slr.status_code != 200:
+                return {"success": False,
+                        "error": f"Grocy returned {slr.status_code} beim Pruefen der Einkaufsliste."}
+            shopping_entries = slr.json()
+
+            # -- F10: vollstaendige Stammdaten einsammeln, bevor irgendetwas geaendert wird --
+            groups_r = await grocy_get(client, "/objects/product_groups")
+            group_names = ({g["id"]: g.get("name") for g in groups_r.json()}
+                           if groups_r.status_code == 200 else {})
+            locations_r = await grocy_get(client, "/objects/locations")
+            location_names = ({l["id"]: l.get("name") for l in locations_r.json()}
+                              if locations_r.status_code == 200 else {})
+            units_r = await grocy_get(client, "/objects/quantity_units")
+            unit_names = ({u["id"]: u.get("name") for u in units_r.json()}
+                         if units_r.status_code == 200 else {})
+            bcr = await grocy_get(client, "/objects/product_barcodes",
+                                  params={"query[]": f"product_id={product_id}"})
+            barcodes = [b["barcode"] for b in bcr.json()] if bcr.status_code == 200 else []
+            ufr = await grocy_get(client, f"/userfields/products/{product_id}")
+            userfields = ufr.json() if ufr.status_code == 200 else {}
+
+            stammdaten = {
+                "product_id": product_id,
+                "name": current_name,
+                "description": prod.get("description"),
+                "product_group_id": prod.get("product_group_id"),
+                "product_group_name": group_names.get(prod.get("product_group_id")),
+                "location_id": prod.get("location_id"),
+                "location_name": location_names.get(prod.get("location_id")),
+                "qu_id_stock": prod.get("qu_id_stock"),
+                "qu_stock_name": unit_names.get(prod.get("qu_id_stock")),
+                "qu_id_purchase": prod.get("qu_id_purchase"),
+                "qu_purchase_name": unit_names.get(prod.get("qu_id_purchase")),
+                "default_best_before_days": prod.get("default_best_before_days", 0),
+                "picture_file_name": prod.get("picture_file_name"),
+                "barcodes": barcodes,
+                "search_term": load_search_terms().get(str(product_id)),
+                "userfields": userfields,
+            }
+
+            # Add-on-Log: vollstaendige Stammdaten VOR der ersten Aenderung (F10)
+            print(f"[DeleteProduct] Stammdaten vor dem Loeschen von Produkt {product_id}: "
+                  f"{json.dumps(stammdaten, ensure_ascii=False)}")
+
+            # -- F3 Durchfuehrung: Einkaufslisten-Eintraege zuerst loeschen --
+            deleted_shopping_entries = []
+            for entry in shopping_entries:
+                dr = await client.delete(f"{GROCY_BASE}/objects/shopping_list/{entry['id']}")
+                if dr.status_code not in (200, 204):
+                    return {"success": False, "product_id": product_id,
+                            "error": f"Einkaufslisten-Eintrag {entry['id']} konnte nicht geloescht "
+                                     f"werden: {dr.status_code}. Produkt wurde NICHT geloescht.",
+                            "stammdaten": stammdaten}
+                deleted_shopping_entries.append(entry["id"])
+
+            # -- F9: eigentliches Loeschen in Grocy, dessen Fehlermeldung unveraendert durchreichen --
+            pdr = await client.delete(f"{GROCY_BASE}/objects/products/{product_id}")
+            if pdr.status_code not in (200, 204):
+                try:
+                    msg = pdr.json().get("error_message", pdr.text)
+                except Exception:
+                    msg = pdr.text
+                return {"success": False, "product_id": product_id,
+                        "error": f"Grocy hat das Loeschen abgelehnt: {msg}",
+                        "stammdaten": stammdaten,
+                        "shopping_list_entries_deleted": deleted_shopping_entries}
+    except httpx.TimeoutException:
+        return {"success": False,
+                "error": "Grocy nicht erreichbar (Timeout). Es wurde nichts geaendert."}
+    except httpx.RequestError as e:
+        return {"success": False,
+                "error": f"Grocy nicht erreichbar: {e}. Es wurde nichts geaendert."}
+
+    # -- F7: add-on-eigene Daten zu diesem Produkt aufraeumen (nach erfolgreichem Loeschen) --
+    remove_image_jobs_for_product(product_id)
+    remove_lookup_pending(product_id)
+    remove_lookup_done_for_product(product_id)
+    terms = load_search_terms()
+    if terms.pop(str(product_id), None) is not None:
+        save_search_terms(terms)
+    if _product_delete_hook is not None:
+        async with httpx.AsyncClient(timeout=15) as cleanup_client:
+            try:
+                await _product_delete_hook(cleanup_client, product_id)
+            except Exception as e:
+                print(f"[DeleteProduct] Elektronik-Querverweise aufraeumen fehlgeschlagen: {e}")
+
+    print(f"[DeleteProduct] Produkt {product_id} ('{current_name}') erfolgreich geloescht.")
+    return {"success": True, "product_id": product_id,
+            "shopping_list_entries_deleted": deleted_shopping_entries,
+            "stammdaten": stammdaten}
 
 
 @mcp.tool()
