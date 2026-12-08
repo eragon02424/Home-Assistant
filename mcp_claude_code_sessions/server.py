@@ -1,5 +1,5 @@
 """
-MCP Claude Code Sitzungen für Home Assistant v0.2.2
+MCP Claude Code Sitzungen für Home Assistant v0.2.3
 
 Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz. Ersetzt auf
 Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
@@ -76,7 +76,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-Version = "0.2.2"
+Version = "0.2.3"
 ListenPort = 8777
 ServerName = "MCP Claude Code Sitzungen"
 
@@ -1282,6 +1282,12 @@ async def Main(Sessions: list[SessionConfig]) -> None:
     finally:
         for Task in LoginTasks:
             Task.cancel()
+        # Offene Anmeldevorgänge sauber schließen (Neustart/Update), sonst bleibt unter Windows conhost.exe zurück.
+        for R in Runtimes:
+            try:
+                await asyncio.wait_for(R.Login.Close("Add-on wird beendet"), timeout=10)
+            except Exception as Error:
+                Log.warning("[%s] Anmeldevorgang beim Beenden nicht sauber geschlossen: %s", R.Session.Prefix, Error)
 
 
 if __name__ == "__main__":
