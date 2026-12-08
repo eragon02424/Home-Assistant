@@ -1,5 +1,5 @@
 """
-MCP Claude Code Sitzungen für Home Assistant v0.2.0
+MCP Claude Code Sitzungen für Home Assistant v0.2.1
 
 Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz. Ersetzt auf
 Dauer die Add-ons mcp_claude_code (Linux-VM) und mcp_VisualStudioConector
@@ -76,7 +76,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-Version = "0.2.0"
+Version = "0.2.1"
 ListenPort = 8777
 ServerName = "MCP Claude Code Sitzungen"
 
@@ -400,6 +400,9 @@ class SshTarget:
             try:
                 return await asyncio.wait_for(Connection.run(Command, check=False), timeout=Timeout)
             except asyncio.TimeoutError as Error:
+                # Verbindung schließen: unter Windows endet damit auch der hängende Prozess dieser Verbindung.
+                self.Connection = None
+                Connection.close()
                 raise RuntimeError(f"[{self.Session.Prefix}] Zeitüberschreitung ({Timeout} s) beim Befehl auf der VM.") from Error
             except (asyncssh.Error, ConnectionError, OSError):
                 self.Connection = None
@@ -505,7 +508,8 @@ class LinuxBackend:
         return None
 
     async def LoginStatusText(self) -> str:
-        R = await self.Target.Run(f"{ShellQuote(self.Session.ClaudeBinary)} auth status < /dev/null 2>&1", 45)
+        # timeout auf der VM selbst, damit ein hängender Aufruf dort nicht liegen bleibt.
+        R = await self.Target.Run(f"timeout -k 5 40 {ShellQuote(self.Session.ClaudeBinary)} auth status < /dev/null 2>&1", 50)
         return (R.stdout or "").strip()
 
     def LoginCommand(self) -> str:

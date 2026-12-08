@@ -1,6 +1,6 @@
 name: "MCP Claude Code Sitzungen"
 description: "Ein MCP-Server für alle Claude-Code-Rechner im eigenen Netz (Linux und Windows). Pro Eintrag der Liste „sessions“ entsteht eine eigene Werkzeuggruppe <Prefix>_StartTask, _GetJobStatus, _GetJobLog, _ListJobs, _StopTask, _CheckLogin und _Login. Startet headless Claude-Code-Jobs (claude -p) per SSH, erkennt verlorene Jobs, prüft die Anmeldung und meldet sie in Home Assistant."
-version: "0.2.0"
+version: "0.2.1"
 slug: "mcp_claude_code_sessions"
 init: false
 arch:
