@@ -1,0 +1,40 @@
+name: "MCP VMware"
+description: "Startet und stoppt VMs von VMware Workstation Pro (Windows) über die REST-API vmrest. Werkzeuge ListVms, StartVm, StopVm, GetVmStatus; pro VM ein Statussensor in Home Assistant (off, starting, running)."
+version: "0.1.0"
+slug: "mcp_vmware"
+init: false
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+host_network: true
+homeassistant_api: true
+privileged:
+  - NET_RAW
+watchdog: "tcp://[HOST]:[PORT:8778]"
+ports:
+  8778/tcp: 8778
+options:
+  poll_seconds: 30
+  shutdown_timeout_minutes: 5
+  pcs: []
+  vms: []
+schema:
+  poll_seconds: "int(10,3600)"
+  shutdown_timeout_minutes: "int(1,120)"
+  pcs:
+    - name: "match(^[A-Za-z][A-Za-z0-9_]*$)"
+      host: "str"
+      port: "port"
+      user: "str"
+      password: "password"
+      https: "bool"
+      cert_fingerprint: "str?"
+  vms:
+    - name: "match(^[A-Za-z][A-Za-z0-9_]*$)"
+      description: "str?"
+      pc: "str"
+      vmx_path: "str"
+      ping_host: "str"
+      ready_timeout_minutes: "int(1,240)?"
