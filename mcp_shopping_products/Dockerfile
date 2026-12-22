@@ -10,6 +10,7 @@ COPY recipes_ui.py /recipes_ui.py
 COPY onedrive_client.py /onedrive_client.py
 COPY grocy_tags.py /grocy_tags.py
 COPY grocy_electronics.py /grocy_electronics.py
+COPY shopping_amount.py /shopping_amount.py
 COPY main.py /main.py
 COPY static /static
 
