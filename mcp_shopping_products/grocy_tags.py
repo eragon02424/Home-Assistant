@@ -106,6 +106,16 @@ def _all_tags(entity: str) -> list:
     return cfg["derived"] + cfg["manual"]
 
 
+def _grocy_error(r) -> str:
+    """Liest Grocys eigene error_message aus der JSON-Antwort (verstaendlicher als der
+    rohe Response-Text), faellt sonst auf die ersten 150 Zeichen des Texts zurueck."""
+    try:
+        msg = r.json().get("error_message")
+    except Exception:
+        msg = None
+    return msg or r.text[:150]
+
+
 def install(server):
     """Registriert die Werkzeuge am MCP-Server und gibt start_auto_queue_worker zurueck."""
     mcp = server.mcp
@@ -114,7 +124,12 @@ def install(server):
     grocy_post = server.grocy_post
     state = {"ready": False}
 
-    # ── Zusatzfelder anlegen bzw. Optionsliste aktuell halten ────────────────
+    async def unit_exists(client, qu_id: int) -> bool:
+        """Prueft eine Mengeneinheiten-ID gegen /objects/quantity_units."""
+        r = await grocy_get(client, "/objects/quantity_units", params={"query[]": f"id={qu_id}"})
+        return r.status_code == 200 and bool(r.json())
+
+    # ── Zusatzfelder anlegen bzw. Optionsliste aktuell halten ───────────────────────
     async def ensure_fields(client):
         if state["ready"]:
             return
@@ -136,7 +151,7 @@ def install(server):
                     "type": "text-single-line", "show_as_column_in_tables": 0, "sort_number": 11})
         state["ready"] = True
 
-    # ── Ableitung der automatischen Tags ─────────────────────────────────────
+    # ── Ableitung der automatischen Tags ──────────────────────────────
     def derive_recipe(rec, positions) -> list:
         tags = []
         desc = rec.get("description") or ""
@@ -306,7 +321,7 @@ def install(server):
         threading.Thread(target=loop, daemon=True).start()
         print(f"[AutoQ] Auto-Queue-Worker gestartet (alle {AUTO_QUEUE_INTERVAL // 60}min)")
 
-    # ── Produktpflege ────────────────────────────────────────────────────────
+    # ── Produktpflege ──────────────────────────────────────
     @mcp.tool()
     async def get_products_for_name_review() -> dict:
         """CLAUDE'S TASK: Set name, group, location, units, MHD and search_term (update_product()).
@@ -341,7 +356,7 @@ def install(server):
         location_id: int,
         product_group_id: int,
         qu_id_stock: int,
-        qu_id_purchase: int,
+        qu_id_purchase: int | None = None,
         description: str = "",
         default_best_before_days: int = 0,
         search_term: str = "",
@@ -349,9 +364,15 @@ def install(server):
         reviewed: bool = False,
     ) -> dict:
         """Legt ein NEUES Produkt bewusst an (Pflicht: Name, Lagerort, Produktgruppe,
-        Mengeneinheiten fuer Lager und Einkauf). Existiert der Name schon: Fehler, kein
+        Lagereinheit qu_id_stock). Existiert der Name schon: Fehler, kein
         Auto-Merge - zum Aendern eines bestehenden Produkts update_product() verwenden,
         bei echten Duplikaten merge_products().
+        EINHEITEN: die Lagereinheit (qu_id_stock) hat Vorrang - Einkaufs-, Verbrauchs- und
+        Preiseinheit werden IMMER gleich der Lagereinheit gesetzt (siehe server.units_from_stock).
+        qu_id_purchase ist optional und nur zur Information: weicht es von qu_id_stock ab,
+        wird es ignoriert und die Antwort enthaelt ein Feld "hinweis", das das erklaert.
+        Unbekannte Einheiten-ID (nicht in /objects/quantity_units): Fehler, nichts wird
+        geschrieben. Ist Grocy nicht erreichbar: success=false mit Ursache.
         tags (z. B. ["Elektronik"]) und reviewed=true (Tag 'Stammdaten gepflegt') werden,
         falls gesetzt, ATOMAR mit dem Anlegen in die Grocy-Antwort desselben Aufrufs
         geschrieben - kein Zeitfenster, in dem der Auto-Queue-Worker ein frisch angelegtes
@@ -361,29 +382,44 @@ def install(server):
         if reviewed and TAG_MASTERDATA not in all_tags:
             all_tags.append(TAG_MASTERDATA)
         validate_tags("products", all_tags, "tags")
-        async with httpx.AsyncClient(timeout=15) as client:
-            existing = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
-            if existing.status_code == 200 and existing.json():
-                return {"success": False,
-                        "error": f"Produkt '{name}' existiert bereits (ID {existing.json()[0]['id']}). "
-                                 f"Zum Aendern update_product() verwenden."}
-            body = {"name": name, "description": description, "location_id": location_id,
-                    "product_group_id": product_group_id, "qu_id_stock": qu_id_stock,
-                    "qu_id_purchase": qu_id_purchase, "default_best_before_days": default_best_before_days}
-            r = await grocy_post(client, "/objects/products", body)
-            if r.status_code != 200:
-                return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
-            product_id = int(r.json()["created_object_id"])
-            if search_term:
-                server.set_search_term_local(product_id, search_term)
-            if all_tags:
-                ordered = _join([t for t in _all_tags("products") if t in all_tags])
-                tr = await grocy_put(client, f"/userfields/products/{product_id}",
-                                     json_body={PRODUCT_FIELD: ordered})
-                if tr.status_code not in (200, 204):
-                    return {"success": False, "product_id": product_id,
-                            "error": f"Produkt angelegt, Tags fehlgeschlagen: {tr.status_code}"}
-        return {"success": True, "product_id": product_id, "name": name, "tags": all_tags}
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                existing = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
+                if existing.status_code == 200 and existing.json():
+                    return {"success": False,
+                            "error": f"Produkt '{name}' existiert bereits (ID {existing.json()[0]['id']}). "
+                                     f"Zum Aendern update_product() verwenden."}
+                if not await unit_exists(client, qu_id_stock):
+                    return {"success": False,
+                            "error": f"Unbekannte Mengeneinheit qu_id_stock={qu_id_stock} (nicht in /objects/quantity_units)."}
+                hinweis = None
+                if qu_id_purchase is not None and qu_id_purchase != qu_id_stock:
+                    hinweis = (f"qu_id_purchase={qu_id_purchase} weicht von der Lagereinheit "
+                               f"qu_id_stock={qu_id_stock} ab und wurde ignoriert - alle vier "
+                               f"Einheitenfelder wurden auf die Lagereinheit gesetzt.")
+                body = {"name": name, "description": description, "location_id": location_id,
+                        "product_group_id": product_group_id,
+                        "default_best_before_days": default_best_before_days,
+                        **server.units_from_stock(qu_id_stock)}
+                r = await grocy_post(client, "/objects/products", body)
+                if r.status_code != 200:
+                    return {"success": False, "error": f"Grocy returned {r.status_code}: {_grocy_error(r)}"}
+                product_id = int(r.json()["created_object_id"])
+                if search_term:
+                    server.set_search_term_local(product_id, search_term)
+                if all_tags:
+                    ordered = _join([t for t in _all_tags("products") if t in all_tags])
+                    tr = await grocy_put(client, f"/userfields/products/{product_id}",
+                                         json_body={PRODUCT_FIELD: ordered})
+                    if tr.status_code not in (200, 204):
+                        return {"success": False, "product_id": product_id,
+                                "error": f"Produkt angelegt, Tags fehlgeschlagen: {tr.status_code}"}
+        except httpx.HTTPError as e:
+            return {"success": False, "error": f"Grocy nicht erreichbar: {e}"}
+        result = {"success": True, "product_id": product_id, "name": name, "tags": all_tags}
+        if hinweis:
+            result["hinweis"] = hinweis
+        return result
 
     @mcp.tool()
     async def update_product(
@@ -403,38 +439,71 @@ def install(server):
         den exakten aktuellen name (genau eins angeben). Nur uebergebene Felder aendern sich;
         reviewed (Tag 'Stammdaten gepflegt', siehe JOB_EXCLUDE_TAGS fuer Ausnahmen wie
         'Elektronik') nur bei ausdruecklicher Angabe. Umbenennen: product_id + new_name
-        angeben. Nicht gefunden: Fehler mit aehnlichen Treffern (Substring-Suche)."""
+        angeben. Nicht gefunden: Fehler mit aehnlichen Treffern (Substring-Suche).
+        EINHEITEN: die Lagereinheit hat Vorrang. Wird qu_id_stock uebergeben, werden alle
+        vier Einheitenfelder (Lager, Einkauf, Verbrauch, Preis) darauf gesetzt (siehe
+        server.units_from_stock). Wird nur qu_id_purchase uebergeben und weicht es von der
+        aktuellen Lagereinheit ab, wird es NICHT uebernommen - die Antwort enthaelt dann
+        "hinweis"; die uebrigen uebergebenen Felder werden trotzdem geaendert. Unbekannte
+        Einheiten-ID (nicht in /objects/quantity_units): Fehler, nichts wird geschrieben.
+        Kann das Produkt zur Pruefung der aktuellen Lagereinheit nicht gelesen werden: Fehler,
+        nichts wird geaendert. Ist Grocy nicht erreichbar: success=false mit Ursache."""
         if product_id is None and not name:
             return {"success": False, "error": "product_id oder name angeben"}
-        async with httpx.AsyncClient(timeout=15) as client:
-            if product_id is None:
-                exact = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
-                if exact.status_code == 200 and exact.json():
-                    product_id = exact.json()[0]["id"]
-                else:
-                    similar = await grocy_get(client, "/objects/products", params={"query[]": f"name~{name}"})
-                    names = [p.get("name") for p in similar.json()] if similar.status_code == 200 else []
-                    return {"success": False, "error": f"Produkt '{name}' nicht gefunden.",
-                            "similar": names[:10]}
-            body = {}
-            for key, value in (("name", new_name), ("description", description),
-                               ("product_group_id", product_group_id), ("location_id", location_id),
-                               ("qu_id_stock", qu_id_stock), ("qu_id_purchase", qu_id_purchase),
-                               ("default_best_before_days", default_best_before_days)):
-                if value is not None:
-                    body[key] = value
-            if body:
-                r = await grocy_put(client, f"/objects/products/{product_id}", json_body=body)
-                if r.status_code not in (200, 204):
-                    return {"success": False, "error": f"Grocy returned {r.status_code}: {r.text[:150]}"}
-            if search_term is not None:
-                server.set_search_term_local(product_id, search_term)
-            if reviewed is not None:
-                await set_product_flag(client, product_id, TAG_MASTERDATA, reviewed)
-        return {"success": True, "product_id": product_id, "name": new_name or name,
-                "reviewed": reviewed}
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                if product_id is None:
+                    exact = await grocy_get(client, "/objects/products", params={"query[]": f"name={name}"})
+                    if exact.status_code == 200 and exact.json():
+                        product_id = exact.json()[0]["id"]
+                    else:
+                        similar = await grocy_get(client, "/objects/products", params={"query[]": f"name~{name}"})
+                        names = [p.get("name") for p in similar.json()] if similar.status_code == 200 else []
+                        return {"success": False, "error": f"Produkt '{name}' nicht gefunden.",
+                                "similar": names[:10]}
 
-    # ── Tag-Werkzeuge ────────────────────────────────────────────────────────
+                hinweis = None
+                units = {}
+                if qu_id_stock is not None:
+                    if not await unit_exists(client, qu_id_stock):
+                        return {"success": False,
+                                "error": f"Unbekannte Mengeneinheit qu_id_stock={qu_id_stock} (nicht in /objects/quantity_units)."}
+                    units = server.units_from_stock(qu_id_stock)
+                elif qu_id_purchase is not None:
+                    current = await grocy_get(client, f"/objects/products/{product_id}")
+                    if current.status_code != 200:
+                        return {"success": False,
+                                "error": f"Produkt {product_id} konnte nicht gelesen werden: {current.status_code}"}
+                    current_stock = current.json().get("qu_id_stock")
+                    if qu_id_purchase != current_stock:
+                        hinweis = (f"qu_id_purchase={qu_id_purchase} weicht von der aktuellen "
+                                   f"Lagereinheit qu_id_stock={current_stock} ab und wurde NICHT "
+                                   f"uebernommen - die Lagereinheit hat Vorrang.")
+
+                body = {}
+                for key, value in (("name", new_name), ("description", description),
+                                   ("product_group_id", product_group_id), ("location_id", location_id),
+                                   ("default_best_before_days", default_best_before_days)):
+                    if value is not None:
+                        body[key] = value
+                body.update(units)
+                if body:
+                    r = await grocy_put(client, f"/objects/products/{product_id}", json_body=body)
+                    if r.status_code not in (200, 204):
+                        return {"success": False, "error": f"Grocy returned {r.status_code}: {_grocy_error(r)}"}
+                if search_term is not None:
+                    server.set_search_term_local(product_id, search_term)
+                if reviewed is not None:
+                    await set_product_flag(client, product_id, TAG_MASTERDATA, reviewed)
+        except httpx.HTTPError as e:
+            return {"success": False, "error": f"Grocy nicht erreichbar: {e}"}
+        result = {"success": True, "product_id": product_id, "name": new_name or name,
+                  "reviewed": reviewed}
+        if hinweis:
+            result["hinweis"] = hinweis
+        return result
+
+    # ── Tag-Werkzeuge ──────────────────────────────────────
     @mcp.tool()
     async def get_tag_definitions() -> dict:
         """Alle Pflege-Tags je Entitaet (recipes, products). 'derived' werden automatisch aus
@@ -604,7 +673,7 @@ def install(server):
                 "products": [{"product_id": p["id"], "name": p.get("name"), "reason": reason}
                              for p, _, reason in sorted(prod, key=lambda x: x[0]["id"])]}
 
-    # ── Rezept-Werkzeuge ─────────────────────────────────────────────────────
+    # ── Rezept-Werkzeuge ────────────────────────────────────
     @mcp.tool()
     async def get_recipe(recipe_id: int) -> dict:
         """Ein Rezept komplett: Name, Portionen, Beschreibung (Klartext und HTML), Links,
