@@ -14,10 +14,13 @@ install(server) registriert:
     noch nicht, wird es angelegt - Tag "Elektronik" + "Stammdaten gepflegt" werden dabei ATOMAR
     zusammen mit dem Anlegen gesetzt, damit der Lebensmittel-Auto-Queue-Worker (grocy_tags.py)
     niemals ein Zeitfenster sieht, in dem das Produkt "Stammdaten gepflegt" traegt, aber noch
-    nicht "Elektronik". Bauteilart, Hersteller, Bestellnummer, Bezugsquelle und Datenblatt-Link
-    werden direkt gesetzt; "Enthaelt"/"Verbaut in" werden ueber contains_add/contains_remove
-    bzw. installed_in_add/installed_in_remove gepflegt - nie als ganzer Text neu geschrieben,
-    die Gegenrichtung (A enthaelt B <=> B ist verbaut in A) wird automatisch mitgepflegt.
+    nicht "Elektronik". Die Lagereinheit (server.QU_STOCK) hat Vorrang: beim Anlegen werden
+    alle vier Einheitenfelder (Lager, Einkauf, Verbrauch, Preis) ueber server.units_from_stock()
+    darauf gesetzt - server.QU_PURCHASE zaehlt hier nicht. Bauteilart, Hersteller,
+    Bestellnummer, Bezugsquelle und Datenblatt-Link werden direkt gesetzt; "Enthaelt"/
+    "Verbaut in" werden ueber contains_add/contains_remove bzw. installed_in_add/
+    installed_in_remove gepflegt - nie als ganzer Text neu geschrieben, die Gegenrichtung
+    (A enthaelt B <=> B ist verbaut in A) wird automatisch mitgepflegt.
   * get_electronics_component: liest ein Bauteil komplett (per product_id oder name), loest
     "Enthaelt"/"Verbaut in" zu id/name/bauteilart auf und meldet in "missing", welche
     Pflegeschritte offen sind. Ohne product_id/name: Filterliste ueber alle Elektronik-Produkte
@@ -259,7 +262,9 @@ def install(server):
         wird das Produkt neu angelegt - dafuer ist location_id Pflicht, siehe list_locations();
         Tag 'Elektronik' + 'Stammdaten gepflegt' werden ATOMAR mit dem Anlegen gesetzt, kein
         Zeitfenster fuer den Lebensmittel-Auto-Queue-Worker). Mindesthaltbarkeit beim Anlegen
-        'laeuft nie ab'. bauteilart wird gegen eine feste Liste validiert (BAUTEILART_OPTIONS,
+        'laeuft nie ab'. Die Lagereinheit (server.QU_STOCK) hat Vorrang: beim Anlegen werden
+        alle vier Einheitenfelder darauf gesetzt (server.units_from_stock, server.QU_PURCHASE
+        zaehlt hier nicht). bauteilart wird gegen eine feste Liste validiert (BAUTEILART_OPTIONS,
         siehe get_electronics_component() ohne Produkt fuer die erlaubten Werte).
 
         description (das normale Grocy-Beschreibungsfeld, kein Zusatzfeld) sollte die Eckdaten
@@ -297,8 +302,7 @@ def install(server):
                                 "error": "Neues Produkt: location_id ist Pflicht (siehe list_locations())."}
                     group_id = await ensure_group(client)
                     body = {"name": name, "description": description, "location_id": location_id,
-                            "qu_id_purchase": server.QU_PURCHASE, "qu_id_stock": server.QU_STOCK,
-                            "default_best_before_days": -1}
+                            "default_best_before_days": -1, **server.units_from_stock(server.QU_STOCK)}
                     if group_id is not None:
                         body["product_group_id"] = group_id
                     r = await grocy_post(client, "/objects/products", body)
