@@ -31,7 +31,7 @@ LOCATION_ID = int(os.environ.get("GROCY_LOCATION_ID", "2"))
 QU_PURCHASE = int(os.environ.get("GROCY_QU_PURCHASE", "2"))
 QU_STOCK = int(os.environ.get("GROCY_QU_STOCK", "2"))
 
-VERSION = "3.23.0"
+VERSION = "3.25.0"
 DATA_DIR = "/data"
 IMAGE_JOBS_FILE = f"{DATA_DIR}/image_jobs.json"
 LOOKUP_PENDING_FILE = f"{DATA_DIR}/lookup_pending.json"
@@ -242,6 +242,18 @@ async def grocy_post(client, path, json_body):
 
 async def grocy_put(client, path, json_body=None, content=None, headers=None):
     return await client.put(f"{GROCY_BASE}{path}", json=json_body, content=content, headers=headers)
+
+def units_from_stock(qu_id_stock: int) -> dict:
+    """Leitet aus der Lagereinheit alle vier Einheitenfelder eines Grocy-Produkts ab - die
+    Lagereinheit hat immer Vorrang, Einkaufs-, Verbrauchs- und Preiseinheit werden ihr
+    gleichgesetzt. Gemeinsam genutzt von create_product/update_product (grocy_tags.py),
+    set_electronics_component (grocy_electronics.py) und api_create_unknown (hier unten)."""
+    return {
+        "qu_id_stock": qu_id_stock,
+        "qu_id_purchase": qu_id_stock,
+        "qu_id_consume": qu_id_stock,
+        "qu_id_price": qu_id_stock,
+    }
 
 def text_to_html(text: str) -> str:
     if not text:
@@ -523,10 +535,17 @@ mcp = MCPServer(
         "  'step completed / data present'. Derived tags are set automatically; manual tags via set_tags():\n"
         "  'Eingriff erforderlich' (+ reason) locks an item for the routines until Jonathan acts.\n"
         "  Task lists: list_recipes_by_tags(), list_products_by_tags(), list_interventions(); counts: get_tag_overview().\n\n"
-        "PRODUCTS: create_product(name, location_id, product_group_id, qu_id_stock, qu_id_purchase, ...)\n"
+        "PRODUCTS: create_product(name, location_id, product_group_id, qu_id_stock, ...)\n"
         "  for a brand-new product (error if the name exists - no silent merge); update_product(product_id\n"
         "  or name, ...) to change an existing one (not found -> error with similar names). Neither tool\n"
         "  guesses: give every field you already know.\n"
+        "  UNITS: the storage unit (qu_id_stock) always wins - purchase/consume/price unit are set equal\n"
+        "  to it. create_product's qu_id_purchase is optional and informational only: if it differs from\n"
+        "  qu_id_stock it is ignored and the response gets a 'hinweis' field explaining that. update_product:\n"
+        "  passing qu_id_stock sets all four unit fields to it; passing only qu_id_purchase that differs\n"
+        "  from the current storage unit is NOT applied (also 'hinweis'), other passed fields still change.\n"
+        "  An unknown unit id (not in /objects/quantity_units) is rejected, nothing is written. If Grocy\n"
+        "  is unreachable both tools return success=false with the cause instead of raising.\n"
         "PRODUCT FLOW (existing products needing data):\n"
         "1. list_products_by_tags(must_not_have=['Stammdaten gepflegt','Eingriff erforderlich']) or\n"
         "   get_products_for_name_review() -> update_product(reviewed=true) (sets tag 'Stammdaten\n"
@@ -1443,7 +1462,7 @@ async def api_create_unknown(request: Request):
         else:
             pr = await grocy_post(client, "/objects/products", {
                 "name": barcode, "location_id": LOCATION_ID,
-                "qu_id_purchase": QU_PURCHASE, "qu_id_stock": QU_STOCK,
+                **units_from_stock(QU_STOCK),
             })
             if pr.status_code != 200:
                 return JSONResponse({"status": "error",
@@ -1474,7 +1493,9 @@ async def api_shopping_list(request: Request):
     """Return the shopping list grouped by product category (like Grocy's own grouping).
     Excludes items currently marked pending-delete (shown separately). Each group has
     a name and a list of items with list_item_id, product_id, name, amount, unit,
-    picture_file_name. Also returns pending_delete: items swiped away, waiting to be
+    picture_file_name. 'unit' is the product's qu_id_stock (storage unit), because
+    shopping list amounts are stored in the storage unit, not the purchase unit.
+    Also returns pending_delete: items swiped away, waiting to be
     permanently removed after PENDING_DELETE_HOURS, each with hours_left."""
     await _purge_expired_pending_deletes()  # opportunistic purge on every load
     pending_ids = {i["list_item_id"] for i in load_shopping_pending_delete()}
@@ -1503,7 +1524,7 @@ async def api_shopping_list(request: Request):
         list_item_id = entry["id"]
         pid = entry.get("product_id")
         product = products_by_id.get(pid, {})
-        qu_id = product.get("qu_id_purchase")
+        qu_id = product.get("qu_id_stock")
         item = {
             "list_item_id": list_item_id,
             "product_id": pid,
